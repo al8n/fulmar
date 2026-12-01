@@ -1683,7 +1683,7 @@ fn every_way_a_challenge_is_refused_invents_no_challenge_out_of_a_value() {
   assert!(past.is_none());
 }
 
-/// The exact tail al8n/wren#77 measured: an element whose value is a
+/// The exact tail al8n/fulmar#77 measured: an element whose value is a
 /// well-formed RFC 9110 §5.6.4 quoted-string carrying a comma, a whole
 /// challenge, another comma, and more of the same value.
 ///
@@ -1707,7 +1707,7 @@ fn yields_no_invented_scheme(lines: &[&[u8]], label: &[u8]) {
 
 #[test]
 fn a_value_the_grammar_admits_is_never_cut_into_a_challenge() {
-  // al8n/wren#77, pinned as the input it was measured on. RFC 9110 §11.2 bounds
+  // al8n/fulmar#77, pinned as the input it was measured on. RFC 9110 §11.2 bounds
   // `#auth-param` nowhere, so
   //
   //     WWW-Authenticate: Basic p1=1, ..., p17=17, x="c, Digest realm=evil, junk"

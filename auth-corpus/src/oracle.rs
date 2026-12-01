@@ -41,7 +41,7 @@
 //!   that showed no challenge among them is not hiding one.
 //!
 //!   **Asked of the POSITION and not of a derivation that reaches it**, which is
-//!   the correction al8n/wren#77 forced. Asking whether the whole value derives
+//!   the correction al8n/fulmar#77 forced. Asking whether the whole value derives
 //!   let a malformed FIRST element decide that no reading licensed a
 //!   quoted-string standing later in the value that §11.2 admits perfectly well
 //!   — so inputs whose probe is plainly a parameter's data graded
@@ -405,7 +405,7 @@ fn auth_param(value: &[u8], at: usize) -> Option<Param> {
 ///   challenge comes from.
 ///
 /// A fault is an element start no reading of the grammar leaves. That is the
-/// correction al8n/wren#77 forced: the old question was whether a derivation of
+/// correction al8n/fulmar#77 forced: the old question was whether a derivation of
 /// the whole value REACHED the position, so one malformed element decided that
 /// no reading licensed a quoted-string standing perfectly well behind it, and
 /// the axis could not see the reader cutting that value in half.
@@ -444,7 +444,7 @@ pub(crate) fn covered(value: &[u8], probe: usize) -> bool {
 /// This exists so that a table naming which of a family's spans §11.2 derives
 /// can be CHECKED against §11.2 rather than transcribed beside it. Two
 /// transcriptions of one production, each tested from the reading that produced
-/// it, is the shape al8n/wren#76 was filed over.
+/// it, is the shape al8n/fulmar#76 was filed over.
 pub(crate) fn derives_a_parameter(element: &[u8]) -> bool {
   match auth_param(element, 0) {
     Some(Param { end: Some(end), .. }) => matches!(boundary(element, end), Some(Edge::Ends)),

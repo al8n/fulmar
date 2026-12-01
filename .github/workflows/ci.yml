@@ -124,6 +124,9 @@ jobs:
       # fulmar-reactor: build-only powerset (the runtime axis tokio/smol plus
       # tls/deflate/tracing) — the socket tests run --all-features in `test`.
       - run: cargo hack build -p fulmar-reactor --feature-powerset --no-dev-deps
+      # fulmar umbrella: each-feature covers every re-export feature on its own
+      # without exploding the full powerset; `--all-features` runs in `test`.
+      - run: cargo hack test -p fulmar --each-feature
 
   test:
     strategy:
@@ -151,6 +154,7 @@ jobs:
       - run: cargo test -p fulmar-trace --all-features
       - run: cargo test -p fulmar-compio --all-features
       - run: cargo test -p fulmar-reactor --all-features
+      - run: cargo test -p fulmar --all-features
       # The gates' own suite. `doc-check` runs in the `doc` job above and
       # `quote-check` in `docs.yml`, but until this step existed nothing in CI
       # ran the tests that check THEM — so a gate that had stopped biting still
@@ -347,6 +351,11 @@ jobs:
       # Run the bare-tier smoke test on the host (x86_64) to confirm it executes
       # without panics (cross-compiled targets cannot run tests in CI without QEMU).
       - run: cargo test -p http3-proto --no-default-features --test tiers
+      # Umbrella crate no_std core re-exports: bare (no alloc), alloc on wasm32,
+      # and no-atomic on Cortex-M0+ (no native atomic CAS).
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,http1,http3,websocket,trace --target thumbv7em-none-eabihf
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,http1,http3,websocket,trace,alloc --target wasm32-unknown-unknown
+      - run: cargo check -p fulmar --no-default-features --features http-semantics,http1,http3,websocket,trace,no-atomic --target thumbv6m-none-eabi
 
   # Pure crates only: the driver crates do real socket IO, which miri cannot
   # interpret (and their unsafe surface is empty regardless).

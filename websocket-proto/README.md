@@ -410,12 +410,12 @@ facade are separate crates, mirroring the `quinn` layering:
 |-------|------|
 | `websocket-proto` | Sans-I/O protocol state machines (this crate) |
 | [`http1-proto`] | Sans-I/O HTTP/1.1 core; the h1 opening handshake runs on its Tunnel API |
-| `fulmar` *(planned)* | batteries-included facade (core + default driver) |
-| `fulmar-reactor` *(planned)* | runtime-agnostic async h1 driver (`tokio` & `smol`) |
-| `fulmar-compio` *(planned)* | `compio` (thread-per-core) async h1 driver |
+| [`fulmar`](https://crates.io/crates/fulmar) | umbrella facade (protocol cores + tracing shim + opt-in async drivers) |
+| [`fulmar-reactor`](https://crates.io/crates/fulmar-reactor) | runtime-agnostic async h1 driver (`tokio` & `smol`) |
+| [`fulmar-compio`](https://crates.io/crates/fulmar-compio) | `compio` (thread-per-core) async h1 driver |
 | `fulmar-h2` *(planned)* | RFC 8441 driver over the `h2` crate |
 | `fulmar-h3` *(planned)* | RFC 9220 driver over `quinn` |
-| `fulmar-trace` *(planned)* | observability shim |
+| [`fulmar-trace`](https://crates.io/crates/fulmar-trace) | observability shim |
 
 ## Conformance
 

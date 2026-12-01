@@ -20,13 +20,12 @@ A Sans-I/O **HTTP & WebSocket** protocol family for Rust — `no_std`-capable, p
 ## Overview
 
 `fulmar` is the umbrella crate for the Fulmar HTTP and WebSocket protocol family. It re-exports the
-Sans-I/O protocol cores under `proto` (`http-semantics`, `http1-proto`, `http3-proto`,
+Sans-I/O protocol cores under `proto` (`http-semantics`, `h1-proto`, `h2-proto`, `h3-proto`,
 `websocket-proto`), the zero-cost tracing shim as `trace` (`fulmar-trace`), and pluggable async
-WebSocket drivers as `reactor` (`fulmar-reactor`, tokio / smol) and `compio` (`fulmar-compio`,
-thread-per-core completion I/O), each behind feature flags.
+drivers (`h1`, `h2`, `h3`, `reactor`, `compio`), each behind feature flags.
 
 ```toml
-# Default: std + WebSocket/HTTP1/HTTP-semantics cores + tokio reactor driver
+# Default: std + WebSocket/H1/HTTP-semantics cores + tokio reactor driver
 fulmar = "0.1"
 
 # Reactor driver on smol with TLS and permessage-deflate
@@ -36,7 +35,7 @@ fulmar = { version = "0.1", default-features = false, features = ["smol", "tls",
 fulmar = { version = "0.1", default-features = false, features = ["compio", "tls"] }
 
 # Pure no_std protocol cores only (no allocator, no async runtime)
-fulmar = { version = "0.1", default-features = false, features = ["http1", "http3", "websocket"] }
+fulmar = { version = "0.1", default-features = false, features = ["h1-proto", "h2-proto", "h3-proto", "websocket"] }
 ```
 
 ## Example (shape of the API)
@@ -65,9 +64,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Or drive the Sans-I/O cores directly (`fulmar::proto::websocket`, `fulmar::proto::http1`,
-`fulmar::proto::http3`, `fulmar::proto::http_semantics`) on any transport, runtime, FFI boundary,
-or bare-metal target:
+Or drive the Sans-I/O cores directly (`fulmar::proto::websocket`, `fulmar::proto::h1`,
+`fulmar::proto::h2`, `fulmar::proto::h3`, `fulmar::proto::http_semantics`) on any transport,
+runtime, FFI boundary, or bare-metal target:
 
 ```rust,ignore
 use fulmar::proto::websocket::{Connection, ConnectionConfig, connection::role};
@@ -83,11 +82,15 @@ let next_deadline = conn.poll_timeout();
 
 | Module | Underlying crate | Feature | `no_std`? |
 |--------|------------------|---------|:---------:|
-| `proto::http_semantics` | [`http-semantics`] | `http-semantics` *(implied by `http1`)* | yes |
-| `proto::http1` | [`http1-proto`] | `http1` *(implied by `websocket`)* | yes |
-| `proto::http3` | [`http3-proto`] | `http3` | yes |
+| `proto::http_semantics` | [`http-semantics`] | `http-semantics` *(implied by `h1-proto` / `h2-proto`)* | yes |
+| `proto::h1` | [`h1-proto`] | `h1-proto` *(implied by `websocket` / `h1`)* | yes |
+| `proto::h2` | [`h2-proto`] | `h2-proto` *(implied by `h2`)* | yes |
+| `proto::h3` | [`h3-proto`] | `h3-proto` *(implied by `h3`)* | yes |
 | `proto::websocket` | [`websocket-proto`] | `websocket` *(default)* | yes |
 | `trace` | [`fulmar-trace`] | `trace` *(default)* | yes |
+| `h1` | [`fulmar-h1`] | `h1` | std |
+| `h2` | [`fulmar-h2`] | `h2` | std |
+| `h3` | [`fulmar-h3`] | `h3` | std |
 | `reactor` | [`fulmar-reactor`] | `reactor` (`tokio` default, or `smol`) | std |
 | `compio` | [`fulmar-compio`] | `compio` | std |
 
@@ -99,10 +102,14 @@ let next_deadline = conn.poll_timeout();
 | `alloc` | `no_std` + `alloc` heap tier for enabled cores | no_std |
 | `no-atomic` | `no_std` heap tier via `portable-atomic` for targets without native atomic CAS | no_std |
 | `http-semantics` | `proto::http_semantics` (RFC 9110 shared semantics) | no_std |
-| `http1` | `proto::http1` + `http-semantics` (RFC 9110 / 9112) | no_std |
-| `http3` | `proto::http3` (RFC 9114 / 9204 / 9220) | no_std |
-| `websocket` *(default)* | `proto::websocket` + `http1` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
+| `h1-proto` | `proto::h1` + `http-semantics` (RFC 9110 / 9112) | no_std |
+| `h2-proto` | `proto::h2` + `http-semantics` (RFC 9113 / 7541 / 8441) | no_std |
+| `h3-proto` | `proto::h3` (RFC 9114 / 9204 / 9220) | no_std |
+| `websocket` *(default)* | `proto::websocket` + `h1-proto` (RFC 6455 / 7692 / 8441 / 9220) | no_std |
 | `trace` *(default)* | `trace` (`fulmar-trace` zero-cost shim) | no_std |
+| `h1` | `h1` (`fulmar-h1` async HTTP/1.1 driver, implies `h1-proto`, `trace`, `std`) | std |
+| `h2` | `h2` (`fulmar-h2` async HTTP/2 driver, implies `h2-proto`, `trace`, `std`) | std |
+| `h3` | `h3` (`fulmar-h3` async HTTP/3 driver, implies `h3-proto`, `trace`, `std`) | std |
 | `reactor` | `reactor` (`fulmar-reactor` runtime-generic driver, implies `websocket`, `trace`, `std`) | std |
 | `tokio` *(default)* | `reactor` + `fulmar-reactor/tokio` | std |
 | `smol` | `reactor` + `fulmar-reactor/smol` | std |
@@ -124,10 +131,14 @@ See [LICENSE-APACHE](../LICENSE-APACHE), [LICENSE-MIT](../LICENSE-MIT) for detai
 Copyright (c) 2026 Al Liu.
 
 [`http-semantics`]: https://crates.io/crates/http-semantics
-[`http1-proto`]: https://crates.io/crates/http1-proto
-[`http3-proto`]: https://crates.io/crates/http3-proto
+[`h1-proto`]: https://crates.io/crates/h1-proto
+[`h2-proto`]: https://crates.io/crates/h2-proto
+[`h3-proto`]: https://crates.io/crates/h3-proto
 [`websocket-proto`]: https://crates.io/crates/websocket-proto
 [`fulmar-trace`]: https://crates.io/crates/fulmar-trace
+[`fulmar-h1`]: https://crates.io/crates/fulmar-h1
+[`fulmar-h2`]: https://crates.io/crates/fulmar-h2
+[`fulmar-h3`]: https://crates.io/crates/fulmar-h3
 [`fulmar-reactor`]: https://crates.io/crates/fulmar-reactor
 [`fulmar-compio`]: https://crates.io/crates/fulmar-compio
 [Github-url]: https://github.com/al8n/fulmar/

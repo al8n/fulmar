@@ -81,7 +81,7 @@ request is not expressible — and neither is one belonging to a different
 handshake: the pending upgrade holds its handshake by mutable borrow and
 `validate_accept` takes no request argument, so there is nothing to cross.
 
-The HTTP is [`http1-proto`]'s: head grammar and caps, RFC 9112 §3.2's `Host`
+The HTTP is [`h1-proto`]'s: head grammar and caps, RFC 9112 §3.2's `Host`
 and request-target rules, RFC 9110 §7.8's upgrade offer and the 101 that
 answers it, and the leftover handoff. What lives here is what RFC 6455 adds on
 top — the key/accept SHA-1, the version check, and negotiation.
@@ -409,7 +409,7 @@ facade are separate crates, mirroring the `quinn` layering:
 | Crate | Role |
 |-------|------|
 | `websocket-proto` | Sans-I/O protocol state machines (this crate) |
-| [`http1-proto`] | Sans-I/O HTTP/1.1 core; the h1 opening handshake runs on its Tunnel API |
+| [`h1-proto`] | Sans-I/O HTTP/1.1 core; the h1 opening handshake runs on its Tunnel API |
 | [`fulmar`](https://crates.io/crates/fulmar) | umbrella facade (protocol cores + tracing shim + opt-in async drivers) |
 | [`fulmar-reactor`](https://crates.io/crates/fulmar-reactor) | runtime-agnostic async h1 driver (`tokio` & `smol`) |
 | [`fulmar-compio`](https://crates.io/crates/fulmar-compio) | `compio` (thread-per-core) async h1 driver |
@@ -463,7 +463,7 @@ Copyright (c) 2026 Al Liu.
 [`RequestView`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.RequestView.html
 [`PendingUpgrade::validate_accept`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.PendingUpgrade.html#method.validate_accept
 [`ServerHandshake::encode_response`]: https://docs.rs/websocket-proto/latest/websocket_proto/handshake/h1/struct.ServerHandshake.html#method.encode_response
-[`http1-proto`]: https://docs.rs/http1-proto
+[`h1-proto`]: https://docs.rs/h1-proto
 [`Client`]: https://docs.rs/websocket-proto/latest/websocket_proto/connection/role/struct.Client.html
 [`no-panic`]: https://docs.rs/no-panic
 [`examples/autobahn-server.rs`]: https://github.com/al8n/fulmar/blob/main/websocket-proto/examples/autobahn-server.rs

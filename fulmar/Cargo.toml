@@ -12,10 +12,14 @@ categories = ["network-programming", "asynchronous", "no-std", "web-programming:
 
 [dependencies]
 http-semantics = { workspace = true, optional = true }
-http1-proto = { workspace = true, optional = true }
-http3-proto = { workspace = true, optional = true }
+h1-proto = { workspace = true, optional = true }
+h2-proto = { workspace = true, optional = true }
+h3-proto = { workspace = true, optional = true }
 websocket-proto = { workspace = true, optional = true }
 fulmar-trace = { workspace = true, optional = true }
+fulmar-h1 = { workspace = true, optional = true }
+fulmar-h2 = { workspace = true, optional = true }
+fulmar-h3 = { workspace = true, optional = true }
 fulmar-reactor = { workspace = true, optional = true }
 fulmar-compio = { workspace = true, optional = true }
 
@@ -27,35 +31,40 @@ default = ["std", "websocket", "trace", "tokio"]
 # use one vocabulary across the whole family.
 std = [
   "http-semantics?/std",
-  "http1-proto?/std",
-  "http3-proto?/std",
+  "h1-proto?/std",
+  "h2-proto?/std",
+  "h3-proto?/std",
   "websocket-proto?/std",
 ]
 alloc = [
   "http-semantics?/alloc",
-  "http1-proto?/alloc",
-  "http3-proto?/alloc",
+  "h1-proto?/alloc",
+  "h2-proto?/alloc",
+  "h3-proto?/alloc",
   "websocket-proto?/alloc",
 ]
 no-atomic = [
   "http-semantics?/no-atomic",
-  "http1-proto?/no-atomic",
-  "http3-proto?/no-atomic",
+  "h1-proto?/no-atomic",
+  "h2-proto?/no-atomic",
+  "h3-proto?/no-atomic",
   "websocket-proto?/no-atomic",
 ]
 
 # Sans-I/O protocol cores (all `no_std`-capable and panic-free).
 http-semantics = ["dep:http-semantics"]
-http1 = ["dep:http1-proto", "http-semantics"]
-http3 = ["dep:http3-proto"]
-websocket = ["dep:websocket-proto", "http1"]
+h1-proto = ["dep:h1-proto", "http-semantics"]
+h2-proto = ["dep:h2-proto", "http-semantics"]
+h3-proto = ["dep:h3-proto"]
+websocket = ["dep:websocket-proto", "h1-proto"]
 
 # Zero-cost tracing shim (`no_std`-capable).
 trace = ["dep:fulmar-trace"]
 
-# Async WebSocket drivers (require `std`). `reactor` is the runtime-agnostic
-# driver (select the runtime with `tokio` or `smol`); `compio` is the
-# completion-I/O (thread-per-core) backend.
+# Async HTTP and WebSocket drivers (require `std`).
+h1 = ["dep:fulmar-h1", "h1-proto", "trace", "std"]
+h2 = ["dep:fulmar-h2", "h2-proto", "trace", "std"]
+h3 = ["dep:fulmar-h3", "h3-proto", "trace", "std"]
 reactor = ["dep:fulmar-reactor", "websocket", "trace", "std"]
 tokio = ["reactor", "fulmar-reactor/tokio"]
 smol = ["reactor", "fulmar-reactor/smol"]
@@ -71,6 +80,9 @@ deflate = [
 ]
 tracing = [
   "fulmar-trace?/tracing",
+  "fulmar-h1?/tracing",
+  "fulmar-h2?/tracing",
+  "fulmar-h3?/tracing",
   "fulmar-reactor?/tracing",
   "fulmar-compio?/tracing",
 ]

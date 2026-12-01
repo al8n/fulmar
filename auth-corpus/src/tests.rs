@@ -56,7 +56,7 @@
 //!   longer claim to.** [`RECOVERED`] carries what is left of that: the SET of
 //!   records that commit moved is still identifiable and its size is asserted,
 //!   but the tally it used to reconstruct is gone, because the commit that
-//!   closed al8n/wren#77 moved the reader and the oracle at once. That
+//!   closed al8n/fulmar#77 moved the reader and the oracle at once. That
 //!   constant records both halves of the move — and the SHAPE it identifies
 //!   them by is wider than the set, so the surplus is a third asserted column
 //!   rather than a caveat.
@@ -566,7 +566,7 @@ type Pinned = (
 /// reading.
 ///
 /// It does not now, and the reason is the point rather than an inconvenience:
-/// the classifier those figures were computed with is the one al8n/wren#77
+/// the classifier those figures were computed with is the one al8n/fulmar#77
 /// found a defect in. [`oracle`](crate::oracle)'s `excused` asked whether the
 /// WHOLE value derives, so one malformed element made it answer "no reading
 /// licenses this" about a quoted-string RFC 9110 §11.2 admits perfectly well —
@@ -819,7 +819,7 @@ const AXIS: [Pinned; 16] = [
 ///
 /// `over-yield` was pinned at 16 for corpus D and 20 for corpus E, and the
 /// suite was green over 36 records that each said the reader had handed a
-/// caller a challenge built out of a parameter's own data. al8n/wren#77 is what
+/// caller a challenge built out of a parameter's own data. al8n/fulmar#77 is what
 /// one of those was worth. A metric held at a non-zero constant is a defect
 /// somebody decided to keep, and the only honest constant for these two is
 /// zero.
@@ -1485,7 +1485,7 @@ fn the_faults_each_corpus_answers_with_are_the_ones_it_answered_with() {
 /// was committed. That reconstruction rested on one thing being true: that the
 /// only difference between the two trees' verdicts was the set below.
 ///
-/// It is no longer. The commit that closed al8n/wren#77 moved two things at
+/// It is no longer. The commit that closed al8n/fulmar#77 moved two things at
 /// once — the reader, which now declines to place a boundary no reading of the
 /// bytes agrees on, and [`oracle`](crate::oracle), whose `excused` had asked
 /// whether the WHOLE value derives and so answered "no reading licenses this"
@@ -1743,7 +1743,7 @@ fn the_records_one_earlier_commit_moved_are_still_the_ones_it_moved() {
 fn the_three_classes_this_module_is_driven_to_zero_on_are_zero() {
   // A metric pinned at a non-zero constant is a defect somebody decided to
   // keep. `over-yield` stood at 16 for corpus D and 20 for corpus E while the
-  // suite was green, and al8n/wren#77 — a `Digest` challenge with a `realm` of
+  // suite was green, and al8n/fulmar#77 — a `Digest` challenge with a `realm` of
   // `evil`, cut out of a parameter's own value on input RFC 9110 §11.2 bounds
   // nowhere — is what one of those records was worth.
   for (name, generator) in generators() {
@@ -2275,7 +2275,7 @@ fn a_second_recovery_epoch_is_a_shape_this_generator_writes() {
 /// `the_spans_this_table_names_are_the_ones_11_2_derives` holds it to
 /// `oracle::derives_a_parameter` element by element. Two transcriptions of one
 /// production, each tested from the reading that produced it, is the shape
-/// al8n/wren#76 was filed over.
+/// al8n/fulmar#76 was filed over.
 ///
 /// Only the `Some(true)` / not-`Some(true)` split is §11.2's to decide. The
 /// third state is a fact about the WALK — that it declines the boundary before
@@ -2650,7 +2650,7 @@ fn the_two_derivations_of_an_element_start_answer_alike() {
   // `oracle::starts_an_element` reads RFC 9110 §5.6.1.2 at ONE offset;
   // `readings::element_starts` is the set of offsets the walk of every reading
   // stands at. Two compositions, and this is the gate that holds them to each
-  // other — the shape al8n/wren#76 was filed over, asked about the rule this
+  // other — the shape al8n/fulmar#76 was filed over, asked about the rule this
   // branch added.
   let mut differ = 0usize;
   let mut probes = 0usize;
@@ -2780,7 +2780,7 @@ fn the_two_derivations_of_excused_answer_alike() {
 /// A row is a DECISION and not a function. `open_at` is one function and four
 /// decisions, and a defect can live in any one of them; listing the functions
 /// would say where the sharing is without saying what it costs. The sharing is
-/// right — two hand-written copies of one production is the shape al8n/wren#76
+/// right — two hand-written copies of one production is the shape al8n/fulmar#76
 /// was filed over and the shape `coding-corpus` exists to prevent — so what was
 /// missing was never the independence, it was a statement of which judgements
 /// fall outside the comparison the sharing buys.
@@ -3468,7 +3468,7 @@ const PROSE_SHARED: [Prose; 7] = [
     in_oracle: "every DQUOTE §11.2 admits a value at whether or not the",
     in_readings: "The DQUOTE standing at the value position is recorded whether or not the",
     coordinated: "both walks count only a string that closes — the answer \
-                  al8n/wren#77 corrected",
+                  al8n/fulmar#77 corrected",
     caught_by: "the_three_classes_this_module_is_driven_to_zero_on_are_zero",
     reds: "hider-unexcused, corpus A, 36 records",
   },
@@ -4273,7 +4273,7 @@ fn the_notice_that_separates_the_two_classes_is_read_from_the_answer() {
   // zero-target being met. So the two answers are separated here instead, over
   // one value of each kind.
   //
-  // The first is al8n/wren#77's own shape behind a duplicate name. The walk no
+  // The first is al8n/fulmar#77's own shape behind a duplicate name. The walk no
   // longer declines there and no longer needs to: a duplicate name is a bound
   // of THIS reader's, so the value still derives, `( token / quoted-string )`
   // is not a choice at `x`'s value position, and the element ends where that
@@ -4325,7 +4325,7 @@ const CONFORMING: [(&str, usize); 16] = [
 #[test]
 fn hider_declined_would_catch_this_witness_from_the_oracle_alone() {
   // A zero-target that would not have caught the defect it was built for is
-  // decoration, so this derives the class of al8n/wren#77's own witness from
+  // decoration, so this derives the class of al8n/fulmar#77's own witness from
   // the ORACLE alone — no reader, and nothing about what any revision of this
   // workspace answers.
   //
@@ -4584,7 +4584,7 @@ fn leaf_inputs() -> Vec<Vec<u8>> {
 ///
 /// **This is not a second reading of `auth-param`.** None of the three decides
 /// where a value position IS; each is a consequence a wrong one violates, which
-/// is the whole difference between a property and the transcription al8n/wren#76
+/// is the whole difference between a property and the transcription al8n/fulmar#76
 /// was filed over.
 fn value_positions_no_auth_param_admits(
   position: impl Fn(&[u8], usize) -> Option<usize>,
@@ -4748,7 +4748,7 @@ fn open_at_answers_that_read_past_the_probe(
 // The controls. Each is a KNOWN-WRONG spelling of one transcription, and each
 // is asserted to violate the one clause it is wrong about — so a property that
 // stopped catching its own defect reds here rather than passing quietly. They
-// are not second transcriptions in al8n/wren#76's sense and cannot decay into
+// are not second transcriptions in al8n/fulmar#76's sense and cannot decay into
 // them: a control edited until it is right stops violating, and the test that
 // requires the violation is what says so.
 
@@ -5071,7 +5071,7 @@ const BWS_INVENTION_MIXED: &[u8] = b"Basic a=1, Broken;junk, Bearer, x \t=\"c, D
 /// each of these writes it so that it cannot be: none, one HTAB, and whitespace
 /// behind the `=` alone. Every one of them reaches
 /// `Challenges::read_challenge`'s scheme fault, which has recovered from the
-/// element's own first byte since al8n/wren#77 — so a fix that moved one of
+/// element's own first byte since al8n/fulmar#77 — so a fix that moved one of
 /// these would be a fix that lost the recovery those already had.
 ///
 /// The first is `corpus_l`'s `opener=list fault=punct closer=bare trap=open`

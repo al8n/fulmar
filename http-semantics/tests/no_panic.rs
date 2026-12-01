@@ -39,7 +39,7 @@
 //! be inferred from its absence.** The `§11's authentication leaves` section
 //! below opens with the omissions its five shims leave — a `Display` impl no
 //! shim in this file covers, and the instantiations of a generic entry point
-//! that a shim driving ONE iterator type does not reach. al8n/wren#69 is the
+//! that a shim driving ONE iterator type does not reach. al8n/fulmar#69 is the
 //! issue filed when a 3312-line file went unshimmed and nothing said so; a gap
 //! that reads as coverage is the defect, and a gap with its reason beside it is
 //! not.
@@ -1199,7 +1199,7 @@ fn content_range_is_panic_free() {
 // ── §11's authentication leaves ──────────────────────────────────────────────
 //
 // WHAT IS NOT PROVEN HERE, said where the coverage is claimed rather than left
-// to be inferred from its absence — al8n/wren#69 is the issue filed when a
+// to be inferred from its absence — al8n/fulmar#69 is the issue filed when a
 // 3312-line file went unshimmed and nothing said so:
 //
 // * **`Display`.** `AuthError` and `ValueSpansFieldLines` derive theirs from

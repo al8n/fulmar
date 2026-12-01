@@ -56,7 +56,7 @@
 //! # `coding-corpus` grades none of these productions
 //!
 //! Asked because that harness exists for several readers of ONE production each
-//! tested from the reading that produced it, which is how al8n/wren#76 happened.
+//! tested from the reading that produced it, which is how al8n/fulmar#76 happened.
 //! No element production here is in it — §8.4.1 writes
 //! `content-coding   = token` where §10.1.4 writes
 //! `transfer-coding    = token *( OWS ";" OWS transfer-parameter )`, and RFC

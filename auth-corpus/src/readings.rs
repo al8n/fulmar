@@ -27,7 +27,7 @@
 //! `token68_end`, `skip_ows`, `skip_sp`, `scan_quoted`, `value_position`,
 //! `boundary` and `raw_comma_end` are read from `oracle`(crate::oracle) rather
 //! than written again. Two transcriptions of one rule, each tested from the
-//! reading that produced it, is the shape al8n/wren#76 was filed over and the
+//! reading that produced it, is the shape al8n/fulmar#76 was filed over and the
 //! shape `coding-corpus` exists to prevent: it doubles the places one typo can
 //! live and halves the chance either copy is read again.
 //!
@@ -365,7 +365,7 @@ fn parameter_derives(value: &[u8], at: usize) -> bool {
 /// element goes on to derive, and that is what `excused` is asked over: the
 /// question is about the POSITION §11.2 admits a string at, not about a
 /// derivation that reaches past it. `oracle::Verdict::excused`'s doc carries
-/// the correction al8n/wren#77 forced, and this is the same rule reached from
+/// the correction al8n/fulmar#77 forced, and this is the same rule reached from
 /// the other side.
 fn parameter(
   value: &[u8],

@@ -304,7 +304,7 @@ const TAILS: [&[u8]; 8] = [
 /// It is pinned by a unit test instead —
 /// `the_line_bound_met_inside_a_value_leaves_the_two_spellings_the_same_answer`
 /// in `http-semantics/src/auth/tests.rs`, beside the forbidden byte's. That
-/// asymmetry is gone as of the commit that closed al8n/wren#77: the bound met
+/// asymmetry is gone as of the commit that closed al8n/fulmar#77: the bound met
 /// with a value still open leaves no boundary either spelling can derive, so
 /// both answer `ChallengeSpansTooManyLines` and then
 /// `ChallengeBoundaryUnknown`. What the unit test now pins is the agreement.
@@ -441,7 +441,7 @@ fn corpus_f(out: &mut impl Write, count: &mut usize) -> std::io::Result<()> {
 /// well-formed RFC 9110 §5.6.4 quoted-string carrying the probe, a comma, and
 /// more of its own data, CLOSING behind all of it.
 ///
-/// The shape al8n/wren#77 was measured on, and the one no other corpus spells.
+/// The shape al8n/fulmar#77 was measured on, and the one no other corpus spells.
 /// Every quoted tail in [`TAILS`] leaves its string OPEN, so a reader could be
 /// right about all of them for the wrong reason — by treating an unterminated
 /// run as special — and still cut this one in half. Here nothing at all is
@@ -458,7 +458,7 @@ const CLOSED_OVER_THE_PROBE: &[u8] = b"x=\"c, Digest realm=z, junk\"";
 /// `TooManyParameters` occurred ZERO times in corpora A..F. Corpus E is the one
 /// that varies a parameter count, and it writes one parameter per FIELD LINE —
 /// so `MAX_CHALLENGE_LINES` always fired first and the parameter bound was never
-/// met. The strongest trigger of the recovery al8n/wren#77 is about was
+/// met. The strongest trigger of the recovery al8n/fulmar#77 is about was
 /// unreachable by the harness built to find it, and the differential was green
 /// over a defect it could not spell.
 ///
@@ -710,7 +710,7 @@ const TRAPS: [(&str, &[u8]); 6] = [
   // Written nowhere until corpus O crossed it by accident: every trap above and
   // below spells the `=` tight, which is the spelling that reaches
   // `read_challenge`'s scheme fault and has recovered from the element's own
-  // first byte since al8n/wren#77.
+  // first byte since al8n/fulmar#77.
   //
   // # Which shapes of this ambiguity a FAMILY writes, and which only a witness
   //
@@ -1934,7 +1934,7 @@ fn render_param(param: &http_semantics::auth::AuthParam<'_>) -> String {
 /// - `over-yield` — the reader showed it, some reading puts it inside a
 ///   quoted-string, and none reads it as a challenge. The caller was handed a
 ///   challenge built out of bytes a sender wrote as that value's data. **This
-///   is the other number this module is driven to zero on**, and al8n/wren#77
+///   is the other number this module is driven to zero on**, and al8n/fulmar#77
 ///   is what a non-zero one was.
 // gate-exempt: Basic =aaaaa, Digest realm=z — one malformed field value this
 // corpus feeds in, production-shaped only because a scheme name happens to be

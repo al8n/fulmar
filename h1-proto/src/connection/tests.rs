@@ -10734,6 +10734,7 @@ mod tunnel {
       head,
       request,
       leftover,
+      expect_other,
     } = s.handle_request(REQUEST).unwrap()
     else {
       panic!("expected an upgrade")
@@ -10751,6 +10752,8 @@ mod tunnel {
     );
     assert_eq!(request.version, Version::Http11);
     assert_eq!(leftover, b"\x81\x03abc");
+    // No `Expect` at all, so no member other than `100-continue` either.
+    assert!(!expect_other);
 
     let mut out = [0u8; 128];
     let n = s.accept(SWITCH, &mut out).unwrap();
@@ -10783,6 +10786,7 @@ mod tunnel {
       head,
       request,
       leftover,
+      expect_other,
     } = s.handle_request(REQUEST).unwrap()
     else {
       panic!("expected a CONNECT")
@@ -10798,11 +10802,94 @@ mod tunnel {
       }
     );
     assert_eq!(leftover, b"\x16\x03\x01\x00\x05");
+    assert!(!expect_other, "no Expect, so no other member");
 
     let mut out = [0u8; 128];
     let none: &[(&str, &[u8])] = &[];
     let n = s.accept(none, &mut out).unwrap();
     assert_eq!(&out[..n], b"HTTP/1.1 200 Connection Established\r\n\r\n");
+  }
+
+  // RFC 9110 §10.1.1: "A server that receives an Expect field value containing a
+  // member other than 100-continue MAY respond with a 417 (Expectation Failed)
+  // status code to indicate that the unexpected expectation cannot be met." Both
+  // classifications carry that fact, off the directive General's
+  // `Item::ExpectOther` is raised from, so a tunnel server answers 417 without
+  // reading the field a second time. `100-continue` alone is not such a member:
+  // on an upgrade it is the ask `owes_continue` reports instead. And the 1.0
+  // MUST-ignore names `100-continue` alone, so a 1.0 CONNECT stating another
+  // member carries it too.
+  #[test]
+  fn a_classified_request_carries_the_other_expectation() {
+    for (request, other, continue_owed) in [
+      (
+        b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: x-ext\r\n\r\n".as_slice(),
+        true,
+        false,
+      ),
+      (
+        b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: 100-continue, x-ext\r\n\r\n",
+        true,
+        true,
+      ),
+      (
+        b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: 100-continue\r\n\r\n",
+        false,
+        true,
+      ),
+    ] {
+      let mut s = Connection::<Server, Tunnel>::new();
+      let Ok(ServerTunnelRequest::Upgrade { expect_other, .. }) = s.handle_request(request) else {
+        panic!("{}: a conforming upgrade offer", request.escape_ascii())
+      };
+      assert_eq!(expect_other, other, "{}", request.escape_ascii());
+      assert_eq!(s.owes_continue(), continue_owed, "{}", request.escape_ascii());
+    }
+
+    for (request, other) in [
+      (
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nExpect: x-ext\r\n\r\n"
+          .as_slice(),
+        true,
+      ),
+      (
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nExpect: 100-continue\r\n\r\n",
+        false,
+      ),
+      (
+        b"CONNECT example.com:443 HTTP/1.0\r\nHost: example.com:443\r\nExpect: x-ext, 100-continue\r\n\r\n",
+        true,
+      ),
+    ] {
+      let mut s = Connection::<Server, Tunnel>::new();
+      let Ok(ServerTunnelRequest::Connect { expect_other, .. }) = s.handle_request(request) else {
+        panic!("{}: a conforming CONNECT", request.escape_ascii())
+      };
+      assert_eq!(expect_other, other, "{}", request.escape_ascii());
+    }
+
+    // `Debug` prints the fact as the bool it is, and the 417 itself is the
+    // driver's to send, through the call that ends a handshake without the
+    // switch.
+    let mut s = Connection::<Server, Tunnel>::new();
+    let classified = s
+      .handle_request(
+        b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: x-ext\r\n\r\n",
+      )
+      .expect("a conforming upgrade offer");
+    let shown = crate::debug_probe::Rendered::debug(&classified);
+    assert!(
+      shown
+        .as_str()
+        .ends_with(", leftover_len: 0, expect_other: true, .. }"),
+      "{}",
+      shown.as_str()
+    );
+    let mut out = [0u8; 64];
+    let n = s
+      .reject(417, b"Expectation Failed", NO_FIELDS, &mut out)
+      .unwrap();
+    assert_eq!(&out[..n], b"HTTP/1.1 417 Expectation Failed\r\n\r\n");
   }
 
   // RFC 9110 §7.8: "A server that receives an Upgrade header field in an
@@ -11555,7 +11642,7 @@ mod tunnel {
     );
     assert!(
       shown.contains(
-        "request: RequestLine { method: \"GET\", target: Origin { path_and_query_len: 25, .. }, version: Http11 }, leftover_len: 15, .. }"
+        "request: RequestLine { method: \"GET\", target: Origin { path_and_query_len: 25, .. }, version: Http11 }, leftover_len: 15, expect_other: false, .. }"
       ),
       "{shown}"
     );
@@ -11581,7 +11668,7 @@ mod tunnel {
     );
     assert!(
       shown.contains(
-        "request: RequestLine { method: \"CONNECT\", target: Authority { host_port_len: 23, .. }, version: Http11 }, leftover_len: 15, .. }"
+        "request: RequestLine { method: \"CONNECT\", target: Authority { host_port_len: 23, .. }, version: Http11 }, leftover_len: 15, expect_other: false, .. }"
       ),
       "{shown}"
     );

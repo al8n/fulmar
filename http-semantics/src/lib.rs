@@ -43,6 +43,7 @@ extern crate std;
 pub mod auth;
 pub mod conditional;
 pub mod date;
+pub mod forwarding;
 pub mod grammar;
 pub mod media;
 pub mod method;

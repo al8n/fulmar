@@ -1,5 +1,25 @@
 # UNRELEASED
 
+## `fulmar-reactor` — `Debug` of the accept and option types prints counts
+
+### Changed
+
+- **`PendingAccept`, `RequestSummary`, `ClientOptions` and `AcceptOptions`
+  print lengths, counts and flags.** A pending accept printed the frames the
+  client pipelined behind its request, and the options printed their
+  subprotocol and extra-header lists, which hold `Authorization` and `Cookie`.
+  `ClientOptions`'s hand-written impl is rewritten, since it printed both
+  lists as well.
+- **`MaybeTls<S>`** prints which side it is and no `S`, with no bound on `S`.
+
+## `fulmar-compio` — `Debug` of the accept and option types prints counts
+
+### Changed
+
+- **`PendingAccept`, `RequestSummary`, `ClientOptions` and `AcceptOptions`
+  print lengths, counts and flags**, as in `fulmar-reactor`: no pipelined
+  bytes, no stream, and no subprotocol or extra-header value.
+
 ## `websocket-proto` — `Debug` prints no frame, payload, key or handshake bytes
 
 ### Changed

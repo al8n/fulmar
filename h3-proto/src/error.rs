@@ -182,9 +182,9 @@ pub enum Error {
   #[error("header field section exceeds the peer's advertised MAX_FIELD_SECTION_SIZE")]
   FieldSectionTooLarge,
   /// The connection is shutting down gracefully: the peer sent a GOAWAY, so no new
-  /// request may be opened on it (RFC 9114 §5.2). Requests already open continue;
-  /// open the new one on a new connection. Not terminal, and not retriable on this
-  /// connection.
+  /// request may be opened on it (RFC 9114 §5.2), or this endpoint sent its own with
+  /// `Connection::goaway`. Requests already open continue; open the new one on a new
+  /// connection. Not terminal, and not retriable on this connection.
   #[error("connection is going away (GOAWAY); open new requests on a new connection")]
   GoingAway,
   /// A connection-level HTTP/3 protocol violation (terminal).

@@ -338,8 +338,19 @@ pub(crate) mod inflate {
     }
 
     /// Drives the streaming inflater over `input`, appending decompressed
-    /// output to `buf` until the input is consumed and no further output is
-    /// produced. `MZFlush::None` keeps the stream open across calls/messages.
+    /// output to `buf`, until a call makes no progress with the input
+    /// consumed: a run yields all the output its input determines.
+    /// `MZFlush::None` keeps the stream open across calls/messages.
+    ///
+    /// A partial window does not mark that point. miniz_oxide inflates into a
+    /// 32 KiB ring and returns at the ring's end with its input consumed and
+    /// output still owed, which the next call writes, input or not. So the
+    /// loop goes on while a call writes or consumes anything, and stops at
+    /// the first call that does neither, or that returns `Err(MZError::Buf)`
+    /// because the stream needs input this run does not have. It ends: every
+    /// call it continues past consumed some of a finite input or wrote some of
+    /// the finite output that input determines, and `max` caps that output
+    /// besides.
     fn feed(&mut self, input: &[u8], max: u64) -> Result<(), InflateFail> {
       let mut cursor = input;
       loop {
@@ -354,6 +365,9 @@ pub(crate) mod inflate {
         // Trim the resized region back to what was actually produced.
         self.buf.truncate(base.saturating_add(written));
 
+        // Accounted BEFORE the status is read: a call that returns
+        // `Err(MZError::Buf)` can carry the last bytes owed, and the decoder
+        // does not hand them over a second time.
         self.inflated_total = self
           .inflated_total
           .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
@@ -368,6 +382,7 @@ pub(crate) mod inflate {
         }
 
         cursor = cursor.get(consumed..).unwrap_or(&[]);
+        let progressed = written > 0 || consumed > 0;
 
         match result.status {
           // Stream finished (a peer sent a final block). Anything still in
@@ -381,20 +396,22 @@ pub(crate) mod inflate {
             self.ended = true;
             return Ok(());
           }
+          // The call moved the stream on, so the next one may too: the ring
+          // can stop a call with output still owed.
+          Ok(_) if progressed => {}
+          // No progress. With the input drained, everything it determines is
+          // out (the open-stream steady state between messages). With input
+          // left, the decoder is refusing bytes of a stream that has not
+          // ended: malformed, and not to be dropped.
           Ok(_) => {
-            // Done with this input once it is drained and the last step made
-            // no progress (the open-stream steady state between messages).
-            if cursor.is_empty() && written == 0 && consumed == 0 {
+            if cursor.is_empty() {
               return Ok(());
             }
-            // All input consumed and the inflater did not fill the whole
-            // window — nothing is buffered waiting to come out.
-            if cursor.is_empty() && written < INFLATE_CHUNK {
-              return Ok(());
-            }
+            return Err(InflateFail::Corrupt);
           }
-          // No progress possible. With the stream still open this just means
-          // "need more input"; that is fine once our input is drained.
+          // The stream needs input this run does not have. That is fine once
+          // our input is drained; this call's output, if any, is accounted
+          // above.
           Err(MZError::Buf) => {
             if cursor.is_empty() {
               return Ok(());

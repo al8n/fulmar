@@ -1336,6 +1336,87 @@ mod deflate_tests {
     }
   }
 
+  /// Regression (Autobahn 12.2.9/12.2.14 and 12.5.10/12.5.15-18): every
+  /// message ends in a performed sync flush, also when a DEFLATE block
+  /// boundary falls inside that flush.
+  ///
+  /// miniz cuts incompressible input into stored blocks of 31 745 bytes. With
+  /// no flush requested it compresses a position only once 258 bytes of
+  /// lookahead are buffered, so a message's last 257 positions wait for the
+  /// `Sync` call. A cut among them makes that call emit a whole block, and
+  /// when the block does not fit the caller's output window the call returns
+  /// early without performing the flush; the calls after it only drain, and
+  /// the last drain fills less than a window. The rule that a partial window
+  /// means the flush is done (a flush loop that stops at the first `Sync`
+  /// call writing less than its 8 KiB window) reds this test: the message
+  /// comes out short by up to 257 bytes and without its sync marker, and the
+  /// next message starts with the missing bytes. At 31 745 the cut is the
+  /// message's last position, so all of its bytes arrive and only its marker
+  /// is lost: the failure shows at the 100-byte message after it.
+  ///
+  /// So the lengths straddle the first two cuts: 31 745..=32 001 and
+  /// 63 490..=63 746 put a cut inside the flush, and 31 740..=31 744, 32 002
+  /// and 63 747 sit just outside it (a 3-byte match in LCG data can move a cut
+  /// by up to 2 bytes). Every message goes through one context-takeover
+  /// compressor, and one independent reference inflater, context kept,
+  /// decodes each in one call into a buffer one byte longer than the message,
+  /// which catches a message that comes out long as well as one that comes
+  /// out short.
+  #[test]
+  #[cfg_attr(
+    miri,
+    ignore = "a byte-exact round trip over 0.7 MB; the interpreter cannot change what the compressor emits"
+  )]
+  fn messages_round_trip_when_a_block_boundary_falls_inside_the_sync_flush() {
+    use miniz_oxide::{
+      DataFormat, MZFlush, MZStatus,
+      inflate::stream::{InflateState, inflate},
+    };
+
+    let lengths = (31_740..=31_750).chain([
+      31_800, 31_999, 32_001, 32_002, 63_490, 63_600, 63_746, 63_747,
+    ]);
+    let mut server = deflate_server(default_params());
+    let mut reference = InflateState::new_boxed(DataFormat::Raw);
+    let mut x: u32 = 0x1234_5678;
+
+    for len in lengths {
+      for (msg_len, follower) in [(len, false), (100, true)] {
+        let what = if follower {
+          format!("the 100-byte message after {len}")
+        } else {
+          format!("the {len}-byte message")
+        };
+        let mut data = vec![0u8; msg_len];
+        for b in &mut data {
+          x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+          *b = (x >> 24) as u8;
+        }
+
+        let mut wire = vec![0u8; msg_len + 4096];
+        let n = server
+          .encode_binary_compressed(&data, &mut wire)
+          .expect("compressed send");
+        let decoded = match FrameHeader::decode(&wire[..n]).expect("decode header") {
+          Decoded::Complete(d) => d,
+          _ => panic!("{what}: incomplete frame header"),
+        };
+        // RFC 7692 §7.2.2: the sender stripped the sync tail; restore it.
+        let mut payload = wire[decoded.consumed()..n].to_vec();
+        payload.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+
+        let mut out = vec![0u8; msg_len + 1];
+        let result = inflate(&mut reference, &payload, &mut out, MZFlush::None);
+        assert_eq!(
+          (result.status, result.bytes_consumed, result.bytes_written),
+          (Ok(MZStatus::Ok), payload.len(), msg_len),
+          "{what}: the reference call's (status, consumed, written)"
+        );
+        assert!(out[..msg_len] == data[..], "{what}: content");
+      }
+    }
+  }
+
   /// Regression: a compressed send rejected for a too-small output
   /// buffer must NOT advance the compressor's context-takeover history — the
   /// retry with an adequate buffer must produce a stream a conformant peer
@@ -1393,12 +1474,25 @@ mod deflate_tests {
   }
 
   /// `worst_case_len` must dominate the actual sync-flushed output for
-  /// incompressible inputs at and around block boundaries.
+  /// incompressible inputs at and around block boundaries, and at 1 MiB.
+  ///
+  /// miniz emits incompressible input as stored blocks of 31 745 bytes, each
+  /// with a 5-byte header, so the output grows by 5 bytes per 31 745 input
+  /// bytes rather than per 65 535. A bound that assumes 65 535-byte blocks,
+  /// `len + 5 * (len / 65_535 + 1) + 64`, falls below the output from about
+  /// 760 KB on: at 1 MiB the output is 1 048 747 bytes against a bound of
+  /// 1 048 725, so that bound reds the 1 MiB case by 22 bytes.
   #[test]
+  #[cfg_attr(
+    miri,
+    ignore = "a byte count over 1.4 MB of compressor output; the interpreter cannot change it"
+  )]
   fn worst_case_len_bounds_actual_output() {
     let mut compressor = compress::CompressorBox::new();
     let mut x: u32 = 0x9E37_79B9;
-    for len in [0usize, 1, 64, 4096, 65_534, 65_535, 65_536, 131_072] {
+    for len in [
+      0usize, 1, 64, 4096, 65_534, 65_535, 65_536, 131_072, 1_048_576,
+    ] {
       let mut data = vec![0u8; len];
       for b in &mut data {
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

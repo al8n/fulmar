@@ -461,6 +461,200 @@ fn a_request_without_an_expectation_owes_no_continue() {
   assert!(!exchange.expect_unanswered, "nothing asked for a 100");
 }
 
+// RFC 9110 §10.1.1: "A server that receives an Expect field value containing a
+// member other than 100-continue MAY respond with a 417 (Expectation Failed)
+// status code to indicate that the unexpected expectation cannot be met." The
+// fact is handed over right after the head, so a server answers 417 without
+// reading the field a second time. A member carrying an argument is not the
+// bare `100-continue`, and a value that does not parse counts as another member
+// — the `100-continue` in front of its fault included, which is no ask.
+#[test]
+fn an_expectation_other_than_continue_is_handed_over() {
+  for asking in [
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: x-ext\r\n\r\n".as_slice(),
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: ext=v;p=x\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-continue=x\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-continue, @\r\n\r\n",
+  ] {
+    let mut c = Connection::<Server, General>::new();
+    let mut it = c.handle(asking);
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+    let Some(Item::ExpectOther { exchange }) = it.next().unwrap() else {
+      panic!("{asking:?}: the other expectation was not handed over")
+    };
+    assert_eq!(exchange.get(), 1);
+    // Nothing else is owed ahead of the body octet still to come.
+    assert!(it.next().unwrap().is_none(), "{asking:?}");
+  }
+
+  // §10.1.1: "The Expect field value is case-insensitive." So this is the
+  // `100-continue` ask, and no other member rides beside it.
+  let mut c = Connection::<Server, General>::new();
+  let mut it =
+    c.handle(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-CONTINUE\r\n\r\n");
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::ExpectContinue { .. })
+  ));
+  assert!(it.next().unwrap().is_none());
+}
+
+// When the field states both, the 417 case comes first. A final status the head
+// alone decides is the first of the two answers §10.1.1 gives an origin server
+// for a `100-continue` — "an immediate response with a final status code, if
+// that status can be determined by examining just the method, target URI, and
+// header fields" — so a driver learns of the member it may refuse before it is
+// asked whether to invite the content. On one field line or two, which RFC 9110
+// §5.2 makes the same value.
+#[test]
+fn both_expectations_are_handed_over_the_other_first() {
+  for asking in [
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: 100-continue, x-ext\r\n\r\n"
+      .as_slice(),
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\nExpect: x-ext\r\nExpect: 100-continue\r\n\r\n",
+  ] {
+    let mut c = Connection::<Server, General>::new();
+    let mut it = c.handle(asking);
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+    assert!(
+      matches!(it.next().unwrap(), Some(Item::ExpectOther { .. })),
+      "{asking:?}"
+    );
+    assert!(
+      matches!(it.next().unwrap(), Some(Item::ExpectContinue { .. })),
+      "{asking:?}"
+    );
+    assert!(it.next().unwrap().is_none(), "{asking:?}");
+  }
+}
+
+// RFC 9110 §10.1.1's own example request, verbatim, which states the one
+// expectation the section defines: that ask is handed over and nothing else is.
+// Its `Content-Length` is past the default ceiling, which would refuse the body
+// and the ask with it, so the ceiling here admits any length.
+#[test]
+fn the_rfcs_expect_example_hands_over_the_continue_ask_alone() {
+  let mut c = Connection::<Server, General>::with_limits(
+    Connection::<Server, General>::default_limits().with_max_body_bytes(u64::MAX),
+  );
+  let mut it = c.handle(
+    b"PUT /somewhere/fun HTTP/1.1\r\nHost: origin.example.com\r\nContent-Type: video/h264\r\nContent-Length: 1234567890987\r\nExpect: 100-continue\r\n\r\n",
+  );
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::ExpectContinue { .. })
+  ));
+  assert!(it.next().unwrap().is_none());
+}
+
+// The other fact is ended by a FINAL response and by nothing else. A
+// `100 (Continue)` answers the `100-continue` member, so a driver that sent one
+// without pulling the items is still handed the member it may answer 417; once a
+// final response has gone out it is handed nothing, because the exchange has had
+// its one answer.
+#[test]
+fn only_a_final_response_discharges_the_other_expectation() {
+  const ASKING: &[u8] =
+    b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nExpect: 100-continue, x-ext\r\n\r\n";
+  let none: &[(&str, &[u8])] = &[];
+  let mut out = [0u8; 96];
+
+  let mut c = Connection::<Server, General>::new();
+  {
+    let mut it = c.handle(ASKING);
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  }
+  let n = c.send_interim(100, none, &mut out).unwrap();
+  assert_eq!(&out[..n], b"HTTP/1.1 100 \r\n\r\n");
+  {
+    let mut it = c.handle(b"abc");
+    assert!(
+      matches!(it.next().unwrap(), Some(Item::ExpectOther { .. })),
+      "a 100 discharged the 417 case"
+    );
+    // The `100-continue` ask is the one the 100 answered.
+    assert!(matches!(
+      it.next().unwrap(),
+      Some(Item::BodyChunk { data: b"abc", .. })
+    ));
+  }
+
+  let mut c = Connection::<Server, General>::new();
+  {
+    let mut it = c.handle(ASKING);
+    assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  }
+  // `Content-Length: 0` because RFC 9112 §6.3 item 8 would otherwise
+  // close-delimit a 417 that states no framing field at all.
+  let empty: &[(&str, &[u8])] = &[("Content-Length", b"0")];
+  let answered = c.send_response(417, b"Expectation Failed", empty, BodyPlan::None, &mut out);
+  assert!(answered.is_ok(), "{answered:?}");
+  {
+    let mut it = c.handle(b"abc");
+    let first = it.next().unwrap();
+    assert!(
+      matches!(first, Some(Item::BodyChunk { data: b"abc", .. })),
+      "a stale fact followed the final response: {first:?}"
+    );
+  }
+}
+
+// The MUST-ignore RFC 9110 §10.1.1 writes for HTTP/1.0 names one member: "A
+// server that receives a 100-continue expectation in an HTTP/1.0 request MUST
+// ignore that expectation." The 417 sentence names no version, so a 1.0 request
+// stating another member hands that member over all the same, and the
+// `100-continue` beside it is still ignored.
+#[test]
+fn an_http_10_request_hands_over_another_expectation() {
+  let mut c = Connection::<Server, General>::new();
+  let mut it = c.handle(
+    b"POST / HTTP/1.0\r\nHost: h\r\nContent-Length: 2\r\nExpect: x-ext, 100-continue\r\n\r\nhi",
+  );
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(it.next().unwrap(), Some(Item::ExpectOther { .. })));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::BodyChunk { data: b"hi", .. })
+  ));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::ExchangeComplete { .. })
+  ));
+}
+
+// A body this end has already refused leaves the exchange one answer, a final
+// status stating the close, and the refusal is what the very next pull reports:
+// the same condition the `100-continue` ask is withheld on.
+#[test]
+fn a_refused_body_hands_over_no_other_expectation() {
+  let mut c = Connection::<Server, General>::with_limits(
+    Connection::<Server, General>::default_limits().with_max_body_bytes(4),
+  );
+  let mut it =
+    c.handle(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nExpect: x-ext\r\n\r\n");
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(
+    it.next(),
+    Err(Error::Refused(Refusal::BodyTooLarge { limit: 4, .. }))
+  ));
+}
+
+// `Expect` is a request field (RFC 9110 §10.1.1), so a RESPONSE carrying one
+// hands a client nothing.
+#[test]
+fn a_response_hands_over_no_expectation() {
+  let mut c = Connection::<Client, General>::new();
+  open_bodiless_request(&mut c, "GET");
+  let mut it = c.handle(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nExpect: x-ext\r\n\r\nok");
+  assert!(matches!(it.next().unwrap(), Some(Item::Head { .. })));
+  assert!(matches!(
+    it.next().unwrap(),
+    Some(Item::BodyChunk { data: b"ok", .. })
+  ));
+}
+
 // RFC 9110 §7.8's two halves, and the 1.0 MUST-ignore folded into has_upgrade.
 #[test]
 fn the_upgrade_offer_is_recorded_only_when_both_halves_name_a_protocol() {
@@ -7003,7 +7197,7 @@ fn an_interim_response_is_refused_to_an_http_10_peer() {
 // in an HTTP/1.0 request, so the ask never reaches the driver at all — the other
 // half of why §15.2's interim response is never owed to such a peer.
 #[test]
-fn an_http_10_expectation_never_reaches_the_driver() {
+fn an_http_10_continue_expectation_never_reaches_the_driver() {
   let mut c = Connection::<Server, General>::new();
   let mut it =
     c.handle(b"POST / HTTP/1.0\r\nHost: h\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nhi");
@@ -12055,6 +12249,7 @@ Connection: Upgrade\r\n\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n";
       } => ("trailer", Some(exchange.get()), name.as_bytes(), value),
       Item::ExchangeComplete { exchange } => ("complete", Some(exchange.get()), &[], &[]),
       Item::ExpectContinue { exchange } => ("expect", Some(exchange.get()), &[], &[]),
+      Item::ExpectOther { exchange } => ("expect other", Some(exchange.get()), &[], &[]),
       Item::Switched { head, leftover } => ("switched", None, head.block(), leftover),
     }
   }

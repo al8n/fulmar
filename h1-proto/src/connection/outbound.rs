@@ -73,8 +73,8 @@ use crate::{
   body::encode::{CHUNK_TERMINATOR, encode_chunk_header, encode_last_chunk_and_trailers},
   connection::{
     CONNECT, Client, Connection, Exchange, FAILED, General, Lifecycle, RecvState, Role,
-    SWITCHING_PROTOCOLS, SendBody, SendState, Server, body_refused, discharge_expect, mint,
-    signal_close,
+    SWITCHING_PROTOCOLS, SendBody, SendState, Server, body_refused, discharge_expect,
+    discharge_other_expect, mint, signal_close,
     tunnel::{CONTINUE, OFFER_NEEDS_BOTH_HALVES, TAKEOVER_STATES_NO_CLOSE},
     writable,
   },
@@ -1108,6 +1108,10 @@ impl Connection<Server, General> {
     // surfaces as an `ExpectContinue` item behind a final response, and a driver
     // that acted on it would write a 1xx §15.2 forbids.
     discharge_expect(&mut self.recv);
+    // The 417 case is answered by this response too, whatever its status: it
+    // is the exchange's one final answer, and an `ExpectOther` item behind it
+    // would tell the driver of a choice it no longer has.
+    discharge_other_expect(&mut self.recv);
     // Same discharge, on the durable copy `Exchange` carries: see
     // `Exchange::expect_unanswered`'s own doc.
     if let Some(exchange) = self.exchange.as_mut() {

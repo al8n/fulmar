@@ -451,6 +451,46 @@ fn connection_goaway_step_runs_clean() {
   ));
 }
 
+// ── connection control stream: our own GOAWAY (server role) ────────────────────
+
+/// Registers request stream `request`, sends (or repeats) our GOAWAY, then drains
+/// transmits and events. The same NOTE as `handle_step`: a smoke, not a link
+/// proof, run in release with its arguments through `black_box` below.
+fn goaway_send_step(conn: &mut StaticConnection<h3_proto::Server>, request: u64) -> bool {
+  use h3_proto::event::{StreamId, StreamRole};
+  conn.provide_stream(StreamRole::Request, StreamId::new(request));
+  let sent = conn.goaway().is_ok();
+  while conn.poll_transmit().is_some() {}
+  while conn.poll_event().is_some() {}
+  sent
+}
+
+#[test]
+fn connection_goaway_send_runs_clean() {
+  use h3_proto::{
+    Connection,
+    event::{StreamId, StreamRole},
+  };
+  let mut conn = Connection::<h3_proto::Server>::new();
+  assert!(black_box(conn.start()).is_ok());
+  conn.provide_stream(
+    black_box(StreamRole::ControlOut),
+    black_box(StreamId::new(3)),
+  );
+  // GOAWAY above request 0; then request 8 arrives at or above it and is rejected,
+  // and the repeated GOAWAY sends nothing new.
+  assert!(goaway_send_step(black_box(&mut conn), black_box(0)));
+  assert!(goaway_send_step(black_box(&mut conn), black_box(8)));
+  // A request id past the QUIC range saturates the identifier instead of overflowing.
+  let mut far = Connection::<h3_proto::Server>::new();
+  assert!(black_box(far.start()).is_ok());
+  far.provide_stream(
+    black_box(StreamRole::ControlOut),
+    black_box(StreamId::new(3)),
+  );
+  assert!(goaway_send_step(black_box(&mut far), black_box(u64::MAX)));
+}
+
 // ── the lie-check: this file's own guard against going vacuous ────────────────
 //
 // PERMANENT: the vacuous-proof failure mode the module doc's `black_box`

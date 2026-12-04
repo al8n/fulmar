@@ -1,5 +1,24 @@
 # UNRELEASED
 
+## `http-semantics` — `Debug` prints lengths, counts and flags, not credentials or field bytes
+
+`Credential`'s `Debug` printed the `Authorization` token, and the parameter and
+multipart types printed the field lines and bodies they walk.
+
+### Changed
+
+- **Credentials and parameters.** `Credential` prints its scheme, its body's
+  line count and length and whether it is a `token68`. `AuthParam` prints its
+  name and its value's length. `AuthParamIter`, `ParamIter`, `MediaTypeParams`
+  and `Fields` print the length left and the cursor.
+- **Messages and bodies.** `ByteRangesReader` prints the body's length and the
+  framer's counters. A byteranges `Part` prints its content's length, whether it
+  has a `Content-Type`, and its `Content-Range` as numbers for a `bytes` range
+  and as lengths for any other unit, never the span. The multipart `Event` and
+  `PartHead` print lengths.
+- **`Preconditions`** prints the clock, the dates, and each tag field's state
+  with its tag count, and whether a `Range` was read. No tag and no `Range` byte.
+
 ## `fulmar-reactor` — `Debug` of the accept and option types prints counts
 
 ### Changed

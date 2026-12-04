@@ -5583,10 +5583,10 @@ fn trailers_refuse_the_fields_that_frame_or_route() {
 
   // `TE` is deliberately NOT in the set, and the boundary is asserted rather than
   // assumed: RFC 9110 §10.1.4's field is hop-by-hop, but this core never
-  // generates it and takes no framing or routing decision from it — the request
-  // path reads one only to refuse a head RFC 9112 §7.4 forbids — so it has no
-  // decision a trailer `TE` could contradict. It falls to §6.5.1's delegated
-  // remainder like any other name the registry governs.
+  // generates it and takes no framing or routing decision from it — every
+  // request path reads one only to refuse a head RFC 9112 §7.4 forbids — so it
+  // has no decision a trailer `TE` could contradict. It falls to §6.5.1's
+  // delegated remainder like any other name the registry governs.
   let (mut c, _) = sending();
   let mut out = [0u8; 128];
   let te: &[(&str, &[u8])] = &[("TE", b"trailers")];
@@ -10235,6 +10235,177 @@ mod tunnel {
     assert_eq!(
       &out[..n],
       b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nExpect: vendor-thing\r\n\r\n"
+    );
+  }
+
+  // RFC 9112 §7.4's two sender MUSTs on `TE`, on both request paths this mode
+  // writes: §7.4 states the first over a client and RFC 9110 §10.1.4 the second
+  // over a sender of the field, so neither handshake is exempt. A `TE` naming
+  // `chunked` is refused with the `TE` option present, so the option is not what
+  // it fails on. A `TE` without the option is refused, the empty one §7.4
+  // prints included. A section breaking both is told about the member, on both
+  // paths, which is the order `open_request` reports them in. Every refusal
+  // writes nothing and begins no handshake.
+  //
+  // Here for the reason the `Expect` rule above is: ONE routine applies both
+  // rules on all three request paths, and these are the two the General tests
+  // do not reach.
+  #[test]
+  fn a_handshake_request_keeps_the_te_sender_rules() {
+    for (fields, expected) in [
+      (
+        &[
+          ("Host", b"h".as_slice()),
+          ("Connection", b"Upgrade, TE"),
+          ("Upgrade", b"websocket"),
+          ("TE", b"chunked"),
+        ] as &[(&str, &[u8])],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+      (
+        &[
+          ("Host", b"h"),
+          ("Connection", b"Upgrade, TE"),
+          ("Upgrade", b"websocket"),
+          ("TE", b"trailers, deflate, Chunked"),
+        ],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+      (
+        &[
+          ("Host", b"h"),
+          ("Connection", b"Upgrade"),
+          ("Upgrade", b"websocket"),
+          ("TE", b"trailers"),
+        ],
+        TE_FIELD_NEEDS_TE_OPTION,
+      ),
+      (
+        &[
+          ("Host", b"h"),
+          ("Connection", b"Upgrade"),
+          ("Upgrade", b"websocket"),
+          ("TE", b""),
+        ],
+        TE_FIELD_NEEDS_TE_OPTION,
+      ),
+      (
+        &[
+          ("Host", b"h"),
+          ("Connection", b"Upgrade"),
+          ("Upgrade", b"websocket"),
+          ("TE", b"chunked"),
+        ],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+    ] {
+      let mut c = Connection::<Client, Tunnel>::new();
+      let mut out = [0xAAu8; 160];
+      assert_eq!(
+        c.open_upgrade(&CHAT, fields, &mut out),
+        Err(Error::InvalidState(expected)),
+        "{fields:?}"
+      );
+      assert_eq!(out, [0xAAu8; 160], "{fields:?}: a refused offer wrote");
+      // The handshake never began, so a corrected offer still opens it.
+      assert!(c.open_upgrade(&CHAT, OFFER, &mut out).is_ok(), "{fields:?}");
+    }
+
+    for (fields, expected) in [
+      (
+        &[
+          ("Host", b"example.com:443".as_slice()),
+          ("Connection", b"TE"),
+          ("TE", b"chunked"),
+        ] as &[(&str, &[u8])],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+      (
+        &[
+          ("Host", b"example.com:443"),
+          ("Connection", b"TE"),
+          ("TE", b"trailers, deflate, Chunked"),
+        ],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+      (
+        &[("Host", b"example.com:443"), ("TE", b"trailers")],
+        TE_FIELD_NEEDS_TE_OPTION,
+      ),
+      (
+        &[("Host", b"example.com:443"), ("TE", b"")],
+        TE_FIELD_NEEDS_TE_OPTION,
+      ),
+      (
+        &[("Host", b"example.com:443"), ("TE", b"chunked")],
+        TE_FIELD_NAMES_NO_CHUNKED,
+      ),
+    ] {
+      let mut c = Connection::<Client, Tunnel>::new();
+      let mut out = [0xAAu8; 160];
+      assert_eq!(
+        c.open_connect(DESTINATION, fields, &mut out),
+        Err(Error::InvalidState(expected)),
+        "{fields:?}"
+      );
+      assert_eq!(out, [0xAAu8; 160], "{fields:?}: a refused CONNECT wrote");
+      assert!(
+        c.open_connect(DESTINATION, CONNECT_HOST, &mut out).is_ok(),
+        "{fields:?}"
+      );
+    }
+
+    // The same position on all three paths: ahead of the `Host` rule, so a
+    // section that names `chunked` and states no `Host` is told about the
+    // member by each of them.
+    let mut out = [0xAAu8; 160];
+    let hostless_offer: &[(&str, &[u8])] = &[
+      ("Connection", b"Upgrade, TE"),
+      ("Upgrade", b"websocket"),
+      ("TE", b"chunked"),
+    ];
+    let hostless: &[(&str, &[u8])] = &[("Connection", b"TE"), ("TE", b"chunked")];
+    assert_eq!(
+      Connection::<Client, Tunnel>::new().open_upgrade(&CHAT, hostless_offer, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+    );
+    assert_eq!(
+      Connection::<Client, Tunnel>::new().open_connect(DESTINATION, hostless, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+    );
+    assert_eq!(
+      client_general().open_request("GET", &CHAT, hostless, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+    );
+    assert_eq!(out, [0xAAu8; 160]);
+
+    // The twins: a `TE` that keeps both rules is the caller's field, and each
+    // path writes it through as given. On the offer the option shares the
+    // `Connection` line that states the `upgrade` one.
+    let offer: &[(&str, &[u8])] = &[
+      ("Host", b"h"),
+      ("Connection", b"Upgrade, TE"),
+      ("Upgrade", b"websocket"),
+      ("TE", b"trailers"),
+    ];
+    let mut c = Connection::<Client, Tunnel>::new();
+    let mut out = [0u8; 160];
+    let n = c.open_upgrade(&CHAT, offer, &mut out).unwrap();
+    assert_eq!(
+      &out[..n],
+      b"GET /chat HTTP/1.1\r\nHost: h\r\nConnection: Upgrade, TE\r\nUpgrade: websocket\r\nTE: trailers\r\n\r\n"
+    );
+
+    let connect: &[(&str, &[u8])] = &[
+      ("Host", b"example.com:443"),
+      ("Connection", b"TE"),
+      ("TE", b"trailers"),
+    ];
+    let mut c = Connection::<Client, Tunnel>::new();
+    let n = c.open_connect(DESTINATION, connect, &mut out).unwrap();
+    assert_eq!(
+      &out[..n],
+      b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nConnection: TE\r\nTE: trailers\r\n\r\n"
     );
   }
 

@@ -61,7 +61,7 @@
 //! | `head::scan`'s `MAX_HEAD_BYTES` / `MAX_HEADERS` | DELIBERATELY DELEGATED — those bound work a PEER can ask of us; an outbound head is bounded by the caller's own buffer, and refusing to write one a peer would accept would be a rule no RFC has (`head::encode`'s "NO SIZE CAP") |
 //! | Which authority the `Host` names | DELIBERATELY DELEGATED — only the caller holds the target URI ([`REQUEST_NEEDS_HOST`]) |
 //! | RFC 9110 §7.8 "A sender of Upgrade MUST also send an `Upgrade` connection option in the Connection header field" | SPLIT, and stated as a RULE rather than as a list, so a path added later is classified by construction instead of by someone remembering this row. **ENFORCED** where writing the field ARMS a switch on this connection; **REFUSED** where a switch could not be answered at all; **DELIBERATELY DELEGATED** at EVERY OTHER head-encoding send path, where the field arms nothing — no 101 arrives because of it and no state machine here moves — and where §7.8 gives a server its own reasons to state it (a 426 "MUST send an Upgrade header field to indicate the acceptable protocols"; any other response "MAY send an Upgrade header field … to advertise" support). Membership today: ARMING is `open_request`'s offer branch ([`OFFER_NEEDS_BOTH_HALVES`]), Tunnel's `open_upgrade`, and Tunnel's `accept` on its 101 branch; REFUSING is `open_connect` (`tunnel::CONNECT_INDICATES_NO_PROTOCOL`); DELEGATED is the remaining six — General's `send_interim`, `send_response` and `send_error_response`, and Tunnel's own `send_interim`, `accept` on its CONNECT-2xx branch, and `reject`. Tunnel has its OWN `send_interim`, distinct from General's same-named one, so counting these paths by name alone undercounts them |
-//! | RFC 9112 §7.4 and RFC 9110 §10.1.4 — a `TE` names no `chunked`, and travels with the `TE` connection option | ENFORCED at `open_request`, over the `declared` walk, by name ([`TE_FIELD_NAMES_NO_CHUNKED`], [`TE_FIELD_NEEDS_TE_OPTION`]); the field's own grammar and §5.6.1.1's empty elements are refused on every path, as for every field that walk reads. NOT ENFORCED at Tunnel's `open_upgrade` and `open_connect`, which write a caller's `TE` as given: `websocket-proto`'s client hands its extra fields to `open_upgrade`, and its round-trip test pins `TE: trailers` written with no `TE` option, so carrying the rule to that path changes that crate's contract and is a change of its own |
+//! | RFC 9112 §7.4 and RFC 9110 §10.1.4 — a `TE` names no `chunked`, and travels with the `TE` connection option | ENFORCED on all three request paths — `open_request`, and Tunnel's `open_upgrade` and `open_connect` — by the one routine [`te_sender_rules`], over the `declared` walk, by name ([`TE_FIELD_NAMES_NO_CHUNKED`], [`TE_FIELD_NEEDS_TE_OPTION`]), in that order, and ahead of the `Host` and `Expect` rules on each path: §7.4 states the first rule over a client and §10.1.4 the second over a sender of the field, so neither exempts a handshake. The field's own grammar and §5.6.1.1's empty elements are refused on every path, as for every field that walk reads |
 //!
 //! What is left after that table is which fields a message ought to carry, and
 //! that is not this module's: `crate::head::encode` checks the grammar of each
@@ -859,15 +859,10 @@ impl Connection<Client, General> {
     }
     // RFC 9112 §7.4's two sender MUSTs on `TE`, the second of them RFC 9110
     // §10.1.4's as well: read off the same walk the §7.8 gates above read, and
-    // refused by name the way `OFFER_NEEDS_BOTH_HALVES` is. The member first,
-    // because a `TE` naming `chunked` is wrong whatever travels beside it, while
-    // the connection option is a fact about its company.
-    if declared.te.names_chunked() {
-      return Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED));
-    }
-    if declared.te_field && !declared.connection_te {
-      return Err(Error::InvalidState(TE_FIELD_NEEDS_TE_OPTION));
-    }
+    // refused by name the way `OFFER_NEEDS_BOTH_HALVES` is — by the one routine
+    // Tunnel's two request paths apply as well, so the three cannot come to
+    // disagree about the rules or their order.
+    te_sender_rules(&declared)?;
     requires_host(&declared)?;
     continue_needs_content(&declared, !matches!(body, BodyPlan::None))?;
     check_framing(body, &declared, true)?;
@@ -1665,7 +1660,7 @@ pub(super) struct Declared {
   ///
   /// Held to its grammar and to §5.6.1.1's empty elements on every path, as
   /// every field this reduction reads is. RFC 9112 §7.4's two sender MUSTs are
-  /// [`open_request`](Connection::open_request)'s to apply.
+  /// [`te_sender_rules`]'s to apply, on every path that writes a request.
   te: CodingList,
   /// RFC 9110 §10.1.1's `Expect`, accumulated across the section's field lines
   /// rather than checked one line at a time.
@@ -1908,6 +1903,33 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
 pub(super) fn continue_needs_content(declared: &Declared, has_content: bool) -> Result<(), Error> {
   if declared.expects_continue() && !has_content {
     return Err(Error::InvalidState(CONTINUE_NEEDS_CONTENT));
+  }
+  Ok(())
+}
+
+/// RFC 9112 §7.4's two sender MUSTs on `TE`, the second of them RFC 9110
+/// §10.1.4's as well, applied to a section already reduced. Each constant's own
+/// doc quotes the sentence it refuses under.
+///
+/// Shared by every outbound request path for the same reason [`requires_host`]
+/// is — all three write requests, so all three owe both rules — and neither
+/// Tunnel path is exempt. §7.4 states the first over a client and §10.1.4 the
+/// second over a sender of the field, and neither names a method or a mode: the
+/// `TE` an upgrade offer or a CONNECT carries reaches the next hop as any
+/// request's does, and an intermediary forwarding it is the hazard the option
+/// exists to prevent.
+///
+/// The member first: a `TE` naming `chunked` is wrong whatever travels beside
+/// it, while the connection option is a fact about the `Connection` field beside
+/// it. And every path applies the two ahead of [`requires_host`] and
+/// [`continue_needs_content`], so of the rules the three paths share, a section
+/// breaking several is told the same one first on each.
+pub(super) fn te_sender_rules(declared: &Declared) -> Result<(), Error> {
+  if declared.te.names_chunked() {
+    return Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED));
+  }
+  if declared.te_field && !declared.connection_te {
+    return Err(Error::InvalidState(TE_FIELD_NEEDS_TE_OPTION));
   }
   Ok(())
 }

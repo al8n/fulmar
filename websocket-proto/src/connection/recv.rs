@@ -211,7 +211,9 @@ pub(crate) mod inflate {
   /// before inflating (the deflate sync-flush boundary the sender removed).
   const SYNC_TAIL: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
 
-  /// Output is drained from the inflater in fixed stack-sized steps.
+  /// The size of the fixed window each `inflate` call writes into. What a
+  /// call wrote is then appended to the run's output buffer, and nothing
+  /// more.
   const INFLATE_CHUNK: usize = 4 * 1024;
 
   /// Why an inflate run could not complete. Both map to a close code at the
@@ -219,18 +221,24 @@ pub(crate) mod inflate {
   pub(crate) enum InflateFail {
     /// The DEFLATE stream is malformed (RFC: fail the connection, 1007).
     Corrupt,
-    /// The inflated message exceeded `max_message_size` (1009).
+    /// The inflated message exceeded `max_message_size`, or the output
+    /// buffer could not grow to hold it (1009).
     TooLarge,
   }
 
-  /// A lazily-created inbound decompressor plus its scratch output buffer.
-  /// Boxed inside `RecvState` so the large dictionary never inflates the
-  /// connection's inline size.
+  /// A lazily-created inbound decompressor plus its output buffer and the
+  /// fixed window each call writes into. Boxed inside `RecvState` so the
+  /// large dictionary never inflates the connection's inline size.
   pub(crate) struct InflateBox {
     state: Box<InflateState>,
     /// Inflated output of the CURRENT frame run; reborrowed by the yielded
-    /// chunk event and overwritten on the next run.
+    /// chunk event and overwritten on the next run. It grows only by what a
+    /// call produced, and fallibly.
     buf: Vec<u8>,
+    /// The window each `inflate` call writes into. A fixed field rather than
+    /// a slice of `buf` grown in advance: a call that produces nothing (the
+    /// closing call of every run) must not grow `buf` to find that out.
+    scratch: [u8; INFLATE_CHUNK],
     /// Inflated bytes accumulated for the in-progress message (reset when a
     /// message completes), checked against `max_message_size`.
     inflated_total: u64,
@@ -265,6 +273,7 @@ pub(crate) mod inflate {
       Box::new(Self {
         state: InflateState::new_boxed(DataFormat::Raw),
         buf: Vec::new(),
+        scratch: [0; INFLATE_CHUNK],
         inflated_total: 0,
         ended: false,
         #[cfg(all(test, feature = "std"))]
@@ -351,23 +360,22 @@ pub(crate) mod inflate {
     /// call it continues past consumed some of a finite input or wrote some of
     /// the finite output that input determines, and `max` caps that output
     /// besides.
+    ///
+    /// Each call writes into the fixed `scratch` window. Only afterwards is
+    /// what it wrote appended to `buf`: once that output has been checked
+    /// against `max`, and after room for it has been reserved fallibly. A
+    /// refused reservation is `TooLarge`, never a panic.
     fn feed(&mut self, input: &[u8], max: u64) -> Result<(), InflateFail> {
       let mut cursor = input;
       loop {
-        let base = self.buf.len();
-        self.buf.resize(base.saturating_add(INFLATE_CHUNK), 0);
-        let Some(window) = self.buf.get_mut(base..) else {
-          return Err(InflateFail::Corrupt);
-        };
-        let result = inflate(&mut self.state, cursor, window, MZFlush::None);
+        let result = inflate(&mut self.state, cursor, &mut self.scratch, MZFlush::None);
         let written = result.bytes_written;
         let consumed = result.bytes_consumed;
-        // Trim the resized region back to what was actually produced.
-        self.buf.truncate(base.saturating_add(written));
 
         // Accounted BEFORE the status is read: a call that returns
         // `Err(MZError::Buf)` can carry the last bytes owed, and the decoder
-        // does not hand them over a second time.
+        // does not hand them over a second time. And checked against `max`
+        // BEFORE anything is appended, so an over-cap call grows nothing.
         self.inflated_total = self
           .inflated_total
           .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
@@ -380,6 +388,13 @@ pub(crate) mod inflate {
         if self.inflated_total > max {
           return Err(InflateFail::TooLarge);
         }
+        let Some(produced) = self.scratch.get(..written) else {
+          return Err(InflateFail::Corrupt);
+        };
+        if self.buf.try_reserve(produced.len()).is_err() {
+          return Err(InflateFail::TooLarge);
+        }
+        self.buf.extend_from_slice(produced);
 
         cursor = cursor.get(consumed..).unwrap_or(&[]);
         let progressed = written > 0 || consumed > 0;
@@ -2742,6 +2757,17 @@ mod tests {
       assert_eq!(
         got,
         [Ev::Start(MessageKind::Binary, true), Ev::Bin(data), Ev::End]
+      );
+
+      // Regression: the output buffer grows only by what the inflater
+      // produced. A buffer sized ahead of each call by an inflate window
+      // (`INFLATE_CHUNK`, 4 KiB) would hold at least a window after any run,
+      // since the run's closing call, which produces nothing, would grow it
+      // first and find that out afterwards.
+      let capacity = conn.inflate_buf_capacity();
+      assert!(
+        (200..4 * 1024).contains(&capacity),
+        "{capacity} bytes of capacity for 200 inflated"
       );
     }
 

@@ -59,10 +59,10 @@ pub enum EncodeError {
   /// its 32 KiB compression window to fewer bits — RFC-legal to send plain
   /// instead).
   ///
-  /// Also returned if the compressor reports a failure, which the way this
-  /// crate drives it leaves no path to. Nothing was sent and the compressor
-  /// was reset, so the next compressed message starts a fresh history; this
-  /// one may be sent plain.
+  /// Also returned if the compressor fails, which happens only when the buffer
+  /// for its output cannot grow. Nothing was sent and the compressor was
+  /// dropped, so the next compressed message starts a fresh one with no
+  /// history; this one may be sent plain.
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   #[error(
@@ -861,23 +861,32 @@ pub(crate) mod compress {
     /// # Errors
     ///
     /// [`EncodeError::CompressionUnavailable`] when miniz_oxide reports
-    /// anything but success over the whole input, which a callback that
-    /// accepts every block leaves no path to. The compressor is reset first:
-    /// that drops the takeover history, and a fresh stream references nothing,
-    /// so a peer that keeps its window still decodes the next message.
+    /// anything but success over the whole input. The callback refuses a block
+    /// only when the scratch buffer cannot grow to hold it, and miniz_oxide
+    /// then reports `PutBufFailed`. The compressor is left mid-stream, and the
+    /// caller must DROP it rather than use or reset it: a reset rebuilds the
+    /// compressor's code buffer, which on wasm32 is a 64 KiB allocation that
+    /// cannot fail softly, at the moment the heap has just refused one. A
+    /// fresh compressor in its place references nothing, so a peer that keeps
+    /// its window still decodes the next message.
     pub(crate) fn compress_message(&mut self, data: &[u8]) -> Result<&[u8], EncodeError> {
       self.buf.clear();
       // The callback appends to the scratch buffer while the compressor is
-      // borrowed mutably: two disjoint fields of `self`.
+      // borrowed mutably: two disjoint fields of `self`. It reserves room for
+      // each block fallibly before appending it, and refuses the block rather
+      // than panic when the buffer cannot grow.
       let buf = &mut self.buf;
       let (status, consumed) =
         compress_to_output(&mut self.inner, data, TDEFLFlush::Sync, |block| {
+          if buf.try_reserve(block.len()).is_err() {
+            return false;
+          }
           buf.extend_from_slice(block);
           true
         });
       if status != TDEFLStatus::Okay || consumed != data.len() {
-        self.inner.reset();
-        self.buf.clear();
+        // Nothing is repaired here: anything that allocates could fail the
+        // same way. The caller drops this compressor.
         return Err(EncodeError::CompressionUnavailable);
       }
 
@@ -912,7 +921,10 @@ where
   /// window bits to be 15 (the `miniz_oxide` compressor always uses a 32 KiB
   /// window; emitting a smaller-window stream requires clamp support that
   /// miniz_oxide does not provide — RFC-legal to send plain in that case).
-  /// Returns [`EncodeError::CompressionUnavailable`] otherwise.
+  /// Returns [`EncodeError::CompressionUnavailable`] otherwise, and also if
+  /// the compressor fails because the buffer for its output cannot grow: the
+  /// compressor is then dropped and the next compressed message starts a fresh
+  /// one with no history.
   #[cfg(feature = "deflate")]
   #[cfg_attr(docsrs, doc(cfg(feature = "deflate")))]
   pub fn encode_text_compressed(
@@ -979,9 +991,10 @@ where
     // would compress against bytes the peer's inflater never received. So the
     // output buffer is preflighted against the worst-case encoded size; the
     // actual frame then fits (on the assumption `worst_case_len` states) and
-    // `write_frame` cannot fail. `compress_message`'s own failure, which it
-    // leaves no path to, commits nothing either: it resets the compressor,
-    // and a fresh stream references no history the peer could lack.
+    // `write_frame` cannot fail. `compress_message`'s own failure (its output
+    // buffer could not grow) commits nothing either: the compressor is
+    // dropped, and the next compressed message starts a fresh one, whose
+    // stream references no history the peer could lack.
     let needed_worst =
       crate::constants::MAX_FRAME_HEADER.saturating_add(compress::worst_case_len(payload.len()));
     if out.len() < needed_worst {
@@ -1013,11 +1026,17 @@ where
     if no_takeover && had_compressor {
       compressor.reset();
     }
-    let written = compressor
-      .compress_message(payload)
-      .and_then(|compressed| self.write_frame(opcode, true, true, compressed, out));
-    // Restore the compressor (and its takeover history) on EVERY path
-    // before surfacing the result.
+    // A failed compression returns here, and the `?` DROPS the compressor
+    // instead of restoring it: the failure means an allocation was just
+    // refused, and dropping allocates nothing, where a reset would rebuild
+    // the compressor's code buffer, on wasm32 a fresh 64 KiB allocation that
+    // cannot fail softly. `self.send.deflate` stays `None`, so the next
+    // compressed send creates a fresh compressor, whose stream references no
+    // history the peer could lack, in either takeover mode.
+    let compressed = compressor.compress_message(payload)?;
+    let written = self.write_frame(opcode, true, true, compressed, out);
+    // Restore the compressor (and its takeover history) whether or not the
+    // write succeeded, before surfacing its result.
     self.send.deflate = Some(compressor);
     let n = written?;
     self.send.message = SendMessageState::Idle;

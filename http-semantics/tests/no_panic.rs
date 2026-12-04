@@ -22,12 +22,13 @@
 //! `negotiation::vary`, `negotiation::encoding_acceptability`,
 //! `multipart::Framer`, `range::multipart::ByteRangesReader`,
 //! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
-//! `grammar::comment_end` and `range::AcceptRanges` are each link-checked via
-//! `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list walk, whose
-//! cursors run over borrowed field lines the caller supplies, whose member
-//! boundaries cross the §5.2 join, and whose `parameter` production is chosen
-//! per field (§5.6.6's or §10.1.4's) and driven here as an OPAQUE argument so
-//! that both arms are proved rather than one folded away;
+//! `grammar::comment_end`, `range::AcceptRanges`,
+//! `forwarding::parse_max_forwards` and `forwarding::MaxForwards::decide` are
+//! each link-checked via `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1
+//! list walk, whose cursors run over borrowed field lines the caller supplies,
+//! whose member boundaries cross the §5.2 join, and whose `parameter`
+//! production is chosen per field (§5.6.6's or §10.1.4's) and driven here as an
+//! OPAQUE argument so that both arms are proved rather than one folded away;
 //! the §12.4.2 `qvalue` reader, whose position-scaled accumulation is this
 //! crate's only checked accumulation; the §12.5.1 weight selection, driven over
 //! the whole walk (the field's lines and the §5.2 join between them, the range
@@ -54,7 +55,9 @@
 //! tables, each a comparison of the method token against the methods RFC 9110
 //! defines. And §5.6.5's comment walk, whose nesting is a bounded counter
 //! rather than a recursion. And §14.3's `Accept-Ranges`, its parse and the
-//! second walk of the field's lines that hands its units back.
+//! second walk of the field's lines that hands its units back. And §7.6.2's
+//! `Max-Forwards`: the reader's checked fold, and the forwarding rule's checked
+//! decrement and clamp.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -228,6 +231,7 @@ use http_semantics::{
   date::{
     DateError, HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from,
   },
+  forwarding::{MaxForwards, MaxForwardsError, parse_max_forwards},
   grammar::{
     CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, parameterised_list,
   },
@@ -2934,6 +2938,58 @@ fn accept_ranges_is_panic_free() {
     (&[], 0),
   ] {
     assert_eq!(shim_accept_ranges(black_box(lines)), want, "{lines:?}");
+  }
+}
+
+// ── RFC 9110 §7.6.2's `Max-Forwards` ──────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `forwarding::parse_max_forwards` — the digit test in front of a
+  /// checked fold, which refuses an overflow rather than wrapping it.
+  fn shim_parse_max_forwards(value: &[u8]) -> Result<u64, MaxForwardsError> {
+    parse_max_forwards(value)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `forwarding::MaxForwards::decide` — the method comparison, the
+  /// checked decrement and the clamp, every argument opaque so no branch of the
+  /// three is folded against a constant.
+  fn shim_max_forwards_decide(method: &str, received: u64, maximum: u64) -> MaxForwards {
+    MaxForwards::decide(method, received, maximum)
+  }
+}
+
+#[test]
+fn max_forwards_is_panic_free() {
+  for (value, want) in [
+    (b"0".as_slice(), Ok(0)),
+    (b"007", Ok(7)),
+    (b"18446744073709551615", Ok(u64::MAX)),
+    (b"18446744073709551616", Err(MaxForwardsError::Overflow)),
+    (b"", Err(MaxForwardsError::NotDigits)),
+    (b"1,2", Err(MaxForwardsError::NotDigits)),
+  ] {
+    assert_eq!(shim_parse_max_forwards(black_box(value)), want, "{value:?}");
+  }
+  for (method, received, maximum, want) in [
+    ("TRACE", 0, 10, MaxForwards::RespondAsFinal),
+    ("OPTIONS", 0, 10, MaxForwards::RespondAsFinal),
+    ("GET", 0, 10, MaxForwards::MayIgnore),
+    ("TRACE", 3, 10, MaxForwards::Forward(2)),
+    ("OPTIONS", u64::MAX, 10, MaxForwards::Forward(10)),
+    (
+      "TRACE",
+      u64::MAX,
+      u64::MAX,
+      MaxForwards::Forward(u64::MAX - 1),
+    ),
+  ] {
+    assert_eq!(
+      shim_max_forwards_decide(black_box(method), black_box(received), black_box(maximum)),
+      want,
+      "{method} {received} {maximum}"
+    );
   }
 }
 

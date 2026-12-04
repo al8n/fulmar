@@ -1,5 +1,23 @@
 # UNRELEASED
 
+## `websocket-proto` — `Debug` prints no frame, payload, key or handshake bytes
+
+### Changed
+
+- **Machines.** `Connection` and `Events` print the state's names, counts and
+  flags, and no buffer or masking key. `MessageAssembler` prints its state and
+  the message's length, and `EncodedHeader` its length. `Client<R>` prints
+  `Client { .. }` with no `R: Debug` bound, since `R` is the masking-key source.
+- **Handshake views.** `ConnectRequest`, `ConnectRequestHeaders`,
+  `ConnectAccept`, `ConnectAcceptHeaders`, `ClientComplete` and the two
+  header iterators print counts and flags and no authority, path or
+  subprotocol; `ConnectRequestView` prints its field count. The handshake types
+  that print their connection no longer print a head digest (see `h1-proto`).
+- **Events and frames.** `TextChunk`, `ControlPayload`, `CloseReceived` and
+  `Event` print lengths and the close code and no payload, text or reason.
+  `FrameHeader`, and `Decoded` and `DecodedHeader` through it, print `masked`
+  and not the masking key.
+
 ## `h3-proto` — `Transmit`'s `Debug` prints no frame bytes
 
 ### Changed

@@ -129,46 +129,60 @@ where
   }
 }
 
-/// One pending stream reset: the stream `id` and its application error `code`. The
-/// abort is emitted as a wire `RESET_STREAM` directly from the dedicated reset
-/// channel (it is never stored in the byte [`TxRing`]).
+/// One pending stream abort: the stream `id`, its application error `code`, and the
+/// halves still to signal. It is emitted as wire `RESET_STREAM` / `STOP_SENDING`
+/// directly from the dedicated reset channel (never stored in the byte [`TxRing`]).
 #[derive(Clone, Copy)]
 pub(crate) struct PendingReset {
-  pub(crate) id: StreamId,
-  pub(crate) code: u64,
+  id: StreamId,
+  code: u64,
+  /// Our sending half still awaits its `RESET_STREAM`.
+  reset: bool,
+  /// The peer's sending half still awaits a `STOP_SENDING`, signalled after the reset.
+  stop: bool,
+  /// A best-effort abort: a server's rejection of a request stream at or above its
+  /// GOAWAY, which the GOAWAY has already announced. A required abort that finds the
+  /// channel full takes its place.
+  best_effort: bool,
 }
 
-/// The number of distinct stream resets the dedicated reset channel holds.
+/// The number of distinct stream aborts the dedicated reset channel holds.
 ///
-/// A stream reset is a per-stream control SIGNAL, not bytes: it is recorded here and
-/// emitted as a `RESET_STREAM` directly by [`poll_transmit`], so — unlike the byte
-/// [`TxRing`] — it is NEVER gated by ring slot capacity. The channel dedups by stream
-/// id (at most one entry per stream, FIRST code wins), and [`poll_transmit`] drains
-/// one entry per call, so it cannot hold more than the number of distinct live streams
-/// reset since the last poll. A handful of slots is generous headroom; exceeding it is
-/// pathological (a flood of distinct streams reset without a single intervening
-/// `poll_transmit`), so the connection fails closed ([`H3Error::ExcessiveLoad`])
-/// rather than silently dropping a reset. Kept small so the inline channel does not
-/// bloat the connection value (see `connection_value_is_small_*`).
+/// A stream abort is a per-stream control SIGNAL, not bytes: it is recorded here and
+/// emitted as `RESET_STREAM` (and, for a GOAWAY rejection, `STOP_SENDING`) directly by
+/// [`poll_transmit`], so — unlike the byte [`TxRing`] — it is NEVER gated by ring slot
+/// capacity. The channel dedups by stream id (at most one entry per stream, FIRST code
+/// wins), and [`poll_transmit`] drains one signal per call, so it cannot hold more than
+/// the number of distinct streams aborted since the last poll. A handful of slots is
+/// generous headroom. A best-effort GOAWAY rejection that finds it full is skipped, and
+/// a required abort that finds it full displaces one of those; only a channel full of
+/// required aborts is pathological (a flood of distinct streams reset without a single
+/// intervening `poll_transmit`), so then the connection fails closed
+/// ([`H3Error::ExcessiveLoad`]) rather than silently dropping a reset. Kept small so
+/// the inline channel does not bloat the connection value (see
+/// `connection_value_is_small_*`).
 ///
 /// [`poll_transmit`]: crate::connection::Connection::poll_transmit
 /// [`H3Error::ExcessiveLoad`]: crate::error::H3Error::ExcessiveLoad
 pub(crate) const RESET_CAP: usize = 4;
 
-/// A small bounded, id-keyed FIFO of stream resets — the dedicated reset
-/// control-signal channel, the SOLE source of `RESET_STREAM`.
+/// A small bounded, id-keyed FIFO of stream aborts — the dedicated reset
+/// control-signal channel, the SOLE source of `RESET_STREAM` and `STOP_SENDING`.
 ///
-/// A stream reset is modeled as a per-stream SIGNAL rather than queued bytes:
-/// [`poll_transmit`] emits one entry per call FIRST and unconditionally (before
+/// A stream abort is modeled as a per-stream SIGNAL rather than queued bytes:
+/// [`poll_transmit`] emits one signal per call FIRST and unconditionally (before
 /// polling the byte [`TxRing`]), so an abort can never be byte-ring-gated, dropped, or
-/// stranded behind a held front transmit. Two sources feed it: the lending `Frames`
-/// carrier records a stream-scoped error it cannot reset in place, and the capacity
-/// backstop records a `RESET_STREAM(RequestRejected)` for an at-capacity stream.
+/// stranded behind a held front transmit. Three sources feed it: the lending `Frames`
+/// carrier records a stream-scoped error it cannot reset in place, the capacity
+/// backstop records a `RESET_STREAM(RequestRejected)` for an at-capacity stream, and a
+/// server that sent GOAWAY records a best-effort rejection — `RESET_STREAM` then
+/// `STOP_SENDING` — for each request stream at or above its identifier.
 ///
 /// Recording is DEDUPED by stream id ([`record`](Self::record)): at most one entry per
 /// stream, the FIRST code wins (exactly-once per RFC 9114 §4.1.2). FIFO is incidental —
-/// emission order among distinct streams does not matter; the queue exists only so a
-/// recorded abort survives until the next `poll_transmit`.
+/// emission order among distinct streams does not matter, which is what lets a required
+/// abort take a best-effort one's place; the queue exists only so a recorded abort
+/// survives until the next `poll_transmit`.
 ///
 /// [`poll_transmit`]: crate::connection::Connection::poll_transmit
 pub(crate) struct PendingResets {
@@ -212,39 +226,121 @@ impl PendingResets {
     out
   }
 
-  /// Records a reset for `id` with `code`, DEDUPED by id (FIRST code wins): a no-op
-  /// returning `true` if `id` is already recorded. Returns `false` only when the
-  /// channel is full of distinct other streams (the caller then fails the connection
-  /// closed — `RESET_CAP` distinct undrained resets is pathological).
+  /// Records a REQUIRED reset for `id` with `code` — a `RESET_STREAM` alone — DEDUPED
+  /// by id (FIRST code wins): a no-op returning `true` if `id` is already recorded. A
+  /// full channel gives up a best-effort GOAWAY rejection to make room. Returns `false`
+  /// only when the channel is full of distinct required aborts (the caller then fails
+  /// the connection closed — `RESET_CAP` distinct undrained resets is pathological).
   pub(crate) fn record(&mut self, id: StreamId, code: u64) -> bool {
-    if self.contains(id) {
+    self.insert(PendingReset {
+      id,
+      code,
+      reset: true,
+      stop: false,
+      best_effort: false,
+    })
+  }
+
+  /// Records a server's best-effort rejection of request stream `id` after its GOAWAY:
+  /// `RESET_STREAM` then `STOP_SENDING`, both with `code`, so both directions of the
+  /// unprocessed request are aborted (RFC 9114 §4.1.1). DEDUPED by id like
+  /// [`record`](Self::record). Returns `false`, recording nothing, when the channel is
+  /// full: the abort is best effort, and a required one may later take its place.
+  pub(crate) fn record_rejection(&mut self, id: StreamId, code: u64) -> bool {
+    self.insert(PendingReset {
+      id,
+      code,
+      reset: true,
+      stop: true,
+      best_effort: true,
+    })
+  }
+
+  /// Inserts `entry` unless its stream is already recorded. A full channel takes a
+  /// required entry in place of its first best-effort one; a best-effort entry finds
+  /// no room there.
+  fn insert(&mut self, entry: PendingReset) -> bool {
+    if self.contains(entry.id) {
       return true;
     }
-    if self.len >= RESET_CAP {
+    if self.len < RESET_CAP {
+      let tail = wrap_add(self.head, self.len, RESET_CAP);
+      let Some(slot) = self.slots.get_mut(tail) else {
+        return false;
+      };
+      *slot = Some(entry);
+      self.len = self.len.saturating_add(1);
+      return true;
+    }
+    if entry.best_effort {
       return false;
     }
-    let tail = wrap_add(self.head, self.len, RESET_CAP);
-    if let Some(slot) = self.slots.get_mut(tail) {
-      *slot = Some(PendingReset { id, code });
-      self.len = self.len.saturating_add(1);
-      true
-    } else {
-      false
+    // Full, so every slot is in the live window: overwrite a best-effort entry in
+    // place (emission order among distinct streams is incidental).
+    match self
+      .slots
+      .iter_mut()
+      .find(|slot| matches!(slot, Some(queued) if queued.best_effort))
+    {
+      Some(slot) => {
+        *slot = Some(entry);
+        true
+      }
+      None => false,
     }
   }
 
-  /// Pops the front reset, or `None` if empty. Used by [`poll_transmit`] to emit one
-  /// pending abort per call.
+  /// The next abort signal to emit, or `None` if nothing is pending. Used by
+  /// [`poll_transmit`] to emit one per call: an entry's `RESET_STREAM`, then — for an
+  /// entry that also stops the peer's sending half — its `STOP_SENDING` on the next
+  /// call, after which the entry is gone.
   ///
   /// [`poll_transmit`]: crate::connection::Connection::poll_transmit
-  pub(crate) fn pop_front(&mut self) -> Option<PendingReset> {
+  pub(crate) fn pop_signal(&mut self) -> Option<StreamKind> {
     if self.len == 0 {
       return None;
     }
-    let item = self.slots.get_mut(self.head).and_then(Option::take);
+    let head = self.head;
+    let Some(entry) = self.slots.get(head).copied().flatten() else {
+      // Unreachable — the live window holds only `Some` — but skip the hole rather
+      // than stall the channel.
+      self.drop_front();
+      return None;
+    };
+    if entry.reset && entry.stop {
+      // The reset now; the entry stays for its STOP_SENDING.
+      if let Some(slot) = self.slots.get_mut(head) {
+        *slot = Some(PendingReset {
+          reset: false,
+          ..entry
+        });
+      }
+      return Some(StreamKind::ResetStream {
+        id: entry.id,
+        code: entry.code,
+      });
+    }
+    self.drop_front();
+    Some(if entry.reset {
+      StreamKind::ResetStream {
+        id: entry.id,
+        code: entry.code,
+      }
+    } else {
+      StreamKind::StopSending {
+        id: entry.id,
+        code: entry.code,
+      }
+    })
+  }
+
+  /// Removes the front entry.
+  fn drop_front(&mut self) {
+    if let Some(slot) = self.slots.get_mut(self.head) {
+      *slot = None;
+    }
     self.head = wrap_add(self.head, 1, RESET_CAP);
     self.len = self.len.saturating_sub(1);
-    item
   }
 }
 
@@ -635,6 +731,31 @@ where
     self.build_transmit(self.head, consumed)
   }
 
+  /// Acknowledges the transmit [`poll`](Self::poll) lent last — unless a partial
+  /// [`consume`](Self::consume) since then leaves part of it for `poll` to re-yield —
+  /// and drops the purged slots at the head, WITHOUT lending the next transmit. The
+  /// connection calls it before retrying a deferred FIN or GOAWAY, so the slots this
+  /// frees are free for that enqueue. Otherwise the retry would see written and purged
+  /// slots still counted as occupied, find no room, and the `poll` after it would
+  /// empty the ring and report nothing to send while the deferred frame was ready.
+  pub(crate) fn reclaim(&mut self) {
+    let capacity = self.capacity();
+    if capacity == 0 {
+      return;
+    }
+    let head = self.head;
+    match self.front {
+      // A partial write still to finish: the slot stays at the head for `poll`.
+      Some(f) if f.consume_seen && f.consumed < self.front_total(head) => return,
+      Some(_) => {
+        self.advance_head(head, capacity);
+        self.front = None;
+      }
+      None => {}
+    }
+    self.drop_head_tombstones(capacity);
+  }
+
   /// Advances the head past any leading tombstoned slots (freeing each held body),
   /// so [`poll`](Self::poll) lands on the next live transmit or empties the ring.
   fn drop_head_tombstones(&mut self, capacity: usize) {
@@ -707,6 +828,30 @@ where
   /// [`start`]: crate::connection::Connection::start
   pub(crate) fn has_capacity_mut(&mut self, n: usize) -> bool {
     self.capacity_via_mut().saturating_sub(self.len) >= n
+  }
+
+  /// Tombstones every queued [`StreamKind::OpenRequest`] transmit not yet handed to
+  /// the driver — all of them but an in-flight front, which [`poll`](Self::poll) lent
+  /// already and the driver may have partly written — and returns how many.
+  /// [`poll`](Self::poll) then skips them, so the driver is never told to open a
+  /// request stream the connection may no longer initiate, while one it already
+  /// holds finishes.
+  pub(crate) fn withdraw_open_requests(&mut self) -> usize {
+    let capacity = self.capacity_via_mut();
+    let first = usize::from(self.front.is_some());
+    let mut withdrawn = 0usize;
+    for offset in first..self.len.min(capacity) {
+      let index = wrap_add(self.head, offset, capacity);
+      if let Some(slot) = self.slots.get_mut(index)
+        && !slot.tombstone
+        && slot.kind == StreamKind::OpenRequest
+      {
+        slot.tombstone = true;
+        clear_slot_body(slot);
+        withdrawn = withdrawn.saturating_add(1);
+      }
+    }
+    withdrawn
   }
 
   /// Tombstones every queued ordinary transmit targeting request stream `id`

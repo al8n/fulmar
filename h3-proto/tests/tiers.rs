@@ -24,9 +24,10 @@ use h3_proto::{General, Server};
 // only on the bare tier (heap tiers grow the store internally). `--all-features
 // --all-targets` also compiles this test under `std`, where `BorrowedConnection`
 // uses the heap store, so the slot type and its `with_buffers` arg are bare-only.
-// `H3Error` / `StreamKind` back the bare capacity-overflow reset assertion.
+// `H3Error` / `StreamKind` back the bare capacity-overflow reset assertion, and
+// `Error` / `Event` the bare GOAWAY one.
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-use h3_proto::{H3Error, StreamKind, StreamSlot};
+use h3_proto::{Error, Event, H3Error, StreamKind, StreamSlot};
 
 type StaticConnection<Ro> = Connection<'static, 'static, 'static, 'static, 'static, Ro>;
 
@@ -604,6 +605,74 @@ fn bare_tier_reset_purges_queued_same_stream_data() {
     conn.poll_transmit().is_none(),
     "the purged same-stream DATA is gone (only the reset remained)"
   );
+}
+
+/// GOAWAY both ways with no heap. A server's GOAWAY goes out on its control stream
+/// carrying the stream ID above its tunnel, and a request stream arriving at that ID
+/// is rejected (its tombstone fits the fixed set); a client that receives a GOAWAY
+/// raises `Event::GoAway` and opens no request.
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_goaway_both_ways() {
+  let mut request_headers = [0u8; HDR_CAP];
+  let mut control_payload = [0u8; CTRL_CAP];
+  let mut tx_bytes = [0u8; TX_BYTES_CAP];
+  let mut event_slots = [None; EVENT_QUEUE_CAP];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 2] = [StreamSlot::EMPTY; 2];
+  let mut server = BorrowedConnection::<Server>::with_buffers(
+    &mut request_headers[..],
+    &mut control_payload[..],
+    &mut tx_bytes[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+    &mut stream_slots[..],
+  );
+  server.start().expect("start failed");
+  while server.poll_transmit().is_some() {}
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  server.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(server.goaway(), Ok(4), "the stream ID above the tunnel's");
+  server.provide_stream(StreamRole::Request, StreamId::new(4));
+  // The rejection goes out first, then the GOAWAY on the control stream.
+  let reset = server.poll_transmit().expect("the rejection").kind();
+  assert!(
+    matches!(reset, StreamKind::ResetStream { id, code }
+      if id == StreamId::new(4) && code == H3Error::RequestRejected.code()),
+    "a request at the GOAWAY's ID is rejected, got {reset:?}"
+  );
+  let goaway_on_control = {
+    let t = server.poll_transmit().expect("the GOAWAY");
+    t.kind() == StreamKind::Existing(StreamId::new(3)) && t.bytes() == [0x07, 0x01, 0x04]
+  };
+  assert!(goaway_on_control, "GOAWAY(4) on the control stream");
+  assert!(server.poll_event().is_none(), "no failure, no event");
+
+  let mut request_headers = [0u8; HDR_CAP];
+  let mut control_payload = [0u8; CTRL_CAP];
+  let mut tx_bytes = [0u8; TX_BYTES_CAP];
+  let mut event_slots = [None; EVENT_QUEUE_CAP];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+  let mut client = BorrowedConnection::<Client>::with_buffers(
+    &mut request_headers[..],
+    &mut control_payload[..],
+    &mut tx_bytes[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+    &mut stream_slots[..],
+  );
+  client.start().expect("start failed");
+  while client.poll_transmit().is_some() {}
+  // The server's control stream: its type byte, an empty SETTINGS, then GOAWAY(4).
+  let mut scratch = [0u8; 64];
+  let control: &[u8] = &[0x00, 0x04, 0x00, 0x07, 0x01, 0x04];
+  if let Ok(mut frames) = client.handle_stream(StreamId::new(3), control, &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  assert_eq!(client.peer_goaway(), Some(4));
+  assert_eq!(client.poll_event(), Some(Event::GoAway(4)));
+  assert_eq!(client.open_with(REQUEST_HEADERS), Err(Error::GoingAway));
 }
 
 #[test]

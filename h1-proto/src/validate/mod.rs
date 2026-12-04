@@ -68,8 +68,8 @@ pub enum BodyFraming {
 ///
 /// Facts about THIS message, in the version-aware form the connection layer
 /// acts on: the scan records the underlying tokens version-agnostically, and
-/// the HTTP/1.0 MUST-ignores (RFC 9110 §7.8 for `Upgrade`, §10.1.1 for
-/// `Expect`) are applied here, where the start line is known.
+/// the HTTP/1.0 MUST-ignores (RFC 9110 §7.8 for `Upgrade`, §10.1.1 for the
+/// `100-continue` expectation) are applied here, where the start line is known.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) struct HeadDirectives {
   /// The connection does not survive this message: `Connection: close`
@@ -88,9 +88,20 @@ pub(crate) struct HeadDirectives {
   /// `Expect: 100-continue` (RFC 9110 §10.1.1). Requests only, and false on an
   /// HTTP/1.0 request, whose expectation a server MUST ignore.
   pub expect_continue: bool,
-  /// An expectation other than `100-continue`, which §10.1.1 lets a server
-  /// answer with 417. Surfaced rather than rejected: 417 is the semantic
-  /// layer's MAY, not a framing fault, so nothing here suggests it.
+  /// The request's `Expect` states a member other than `100-continue`, or does
+  /// not parse — RFC 9110 §10.1.1's 417 case. Requests only.
+  ///
+  /// Surfaced rather than rejected: 417 is the server's MAY, not a framing
+  /// fault, so this core suggests no status for it. The driver is handed it as
+  /// [`Item::ExpectOther`](crate::Item::ExpectOther), which `commit_head` in
+  /// `connection::inbound` arms from these directives — or, on a tunnel
+  /// server, as the `expect_other` of the
+  /// [`ServerTunnelRequest`](crate::ServerTunnelRequest) that `classify` in
+  /// `connection::tunnel` builds from them.
+  ///
+  /// Not version-guarded, unlike `expect_continue`: the HTTP/1.0 MUST-ignore
+  /// names the `100-continue` expectation, and the 417 sentence names no
+  /// version.
   pub has_other_expect: bool,
 }
 
@@ -137,6 +148,16 @@ pub(crate) struct HeadDirectives {
 /// `Upgrade` and of a 100-continue expectation in an HTTP/1.0 request MUSTs, so
 /// `has_upgrade` and `expect_continue` come out false there however the fields
 /// arrived.
+///
+/// `has_other_expect` is guarded by nothing, and the reason is which entity the
+/// MUST governs. RFC 9110 §10.1.1: "A server that receives a 100-continue
+/// expectation in an HTTP/1.0 request MUST ignore that expectation." That is
+/// the `100-continue` member and no other, while the 417 sentence is written
+/// over a member other than it with no version in it: "A server that receives
+/// an Expect field value containing a member other than 100-continue MAY
+/// respond with a 417 (Expectation Failed) status code to indicate that the
+/// unexpected expectation cannot be met." So an HTTP/1.0 request stating
+/// `Expect: x-ext` still hands the server that choice.
 pub(crate) fn validate_request(
   rl: &RequestLine<'_>,
   v: &HeadView<'_>,
@@ -146,15 +167,15 @@ pub(crate) fn validate_request(
   let framing = request_framing(rl.version, v)?;
 
   let mut directives = connection_directives(rl.version, v);
+  // DERIVED here, from a value the scan has finished accumulating — the
+  // accumulator carries provisional facts and the malformed verdict across
+  // every field line and across §5.2's join, and this is the first point at
+  // which the whole combined value is known to be complete.
+  let expect = v.key_fields().expect;
   if !is_http_10(rl.version) {
-    // DERIVED here, from a value the scan has finished accumulating — the
-    // accumulator carries provisional facts and the malformed verdict across
-    // every field line and across §5.2's join, and this is the first point at
-    // which the whole combined value is known to be complete.
-    let expect = v.key_fields().expect;
     directives.expect_continue = expect.expects_continue();
-    directives.has_other_expect = expect.has_other();
   }
+  directives.has_other_expect = expect.has_other();
   Ok((framing, directives))
 }
 
@@ -712,6 +733,28 @@ fn codings(v: &HeadView<'_>) -> Codings {
 /// them out of a scanned head, while the send side is PUSHED them one at a time
 /// by a caller's `Headers` supplier and has no iterator to offer. Both feed this,
 /// so the element rules — and the order the verdicts are decided in — exist once.
+///
+/// # `TE`'s list too, on the send side
+///
+/// RFC 9110 §10.1.4 builds `TE` out of the same production:
+///
+/// ```text
+/// TE                 = #t-codings
+/// t-codings          = "trailers" / ( transfer-coding [ weight ] )
+/// transfer-coding    = token *( OWS ";" OWS transfer-parameter )
+/// transfer-parameter = token BWS "=" BWS ( token / quoted-string )
+/// weight = OWS ";" OWS "q=" qvalue
+/// ```
+///
+/// Both additions lie inside `transfer-coding`'s own language: `trailers` is a
+/// `token`, and a `q=` whose `qvalue` is digits and a dot is a
+/// `transfer-parameter` with a `token` for its value. So a `TE` member is
+/// exactly a `transfer-coding`, and this walk delimits and validates `TE`'s list
+/// as it does `Transfer-Encoding`'s — a comma inside a quoted parameter value
+/// is data in both, and §5.2's join cuts neither. The send side asks it
+/// [`names_chunked`](Self::names_chunked) and
+/// [`stray_comma`](Self::stray_comma) for RFC 9112 §7.4's sake; the verdicts
+/// about framing are `Transfer-Encoding`'s alone.
 #[derive(Debug)]
 pub(crate) struct CodingList {
   /// How many `chunked` codings the list names.
@@ -796,7 +839,41 @@ impl CodingList {
     self.present && self.parsed() && (self.saw_empty || self.expecting)
   }
 
-  /// Folds one `Transfer-Encoding` field line's value into the list.
+  /// SENDER side: the combined value holds an empty element — a comma, or the
+  /// one RFC 9110 §5.2's join puts between two field lines, with no element on
+  /// one side of it.
+  ///
+  /// Where this parts from [`empty_element`](Self::empty_element) is a value
+  /// that holds no comma and names nothing: that one counts it as an empty
+  /// element and this does not. RFC 9110 §5.6.1.1 writes a sender's `#` list as
+  /// `#element => [ 1#element ]`, so the empty value is the bracket's empty
+  /// alternative rather than an element, and RFC 9112 §7.4 prints `TE:` among
+  /// its examples of TE use. The `TE` list is asked this one; an empty `TE` is a
+  /// value a sender may write, and `TE: ,gzip` is not.
+  ///
+  /// `parsed` first, for the reason `empty_element` gives.
+  pub(crate) const fn stray_comma(&self) -> bool {
+    // After a value that named something, an element is expected only behind a
+    // comma or a join that nothing followed. Before one, a comma at the start
+    // already set `saw_empty`, so what is left there is the empty value.
+    self.present && self.parsed() && (self.saw_empty || (self.expecting && self.any))
+  }
+
+  /// Whether the list names RFC 9112 §7.1's `chunked` as a CODING — the token a
+  /// member opens with, compared without regard to case — in a value that
+  /// parsed.
+  ///
+  /// The send side asks it of a `TE` list, for RFC 9112 §7.4's first sender
+  /// MUST. A `chunked` inside a parameter value opens no member and is not
+  /// counted, so `gzip;p=chunked` and `gzip;p="a, chunked"` name `gzip` alone.
+  /// A value that did not parse answers `false`: nothing may be concluded from
+  /// it, and the send side refuses it on its grammar before this is asked.
+  pub(crate) const fn names_chunked(&self) -> bool {
+    self.parsed() && self.chunked > 0
+  }
+
+  /// Folds one `Transfer-Encoding` field line's value into the list — or, on the
+  /// send side, one `TE` line's.
   ///
   /// Splitting on commas ahead of parameters is safe for what this accepts: a
   /// parameter is only legal on a coding this core rejects anyway, so a comma

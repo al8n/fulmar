@@ -72,9 +72,9 @@ a ruling and not a gap, and it settles the rules RFC 9110 writes for an
 intermediary alone: they are STATED where a caller meets the value they govern,
 so that a caller acting as one can obey them, and they are not enforced here.
 RFC 9110 §12.5.5's "A proxy MUST NOT generate "*" in a Vary field value." is one
-such rule, stated at `negotiation::VaryMember::Wildcard`; §7.6.2's
-`Max-Forwards` and §7.6.3's `Via` are out of scope by this same sentence rather
-than missing.
+such rule, stated at `negotiation::VaryMember::Wildcard`. The one exception is
+what an intermediary READS: `forwarding` serves one with readers of §7.6.2's
+`Max-Forwards` and §7.6.3's `Via`, and with §7.6.2's forwarding rule.
 
 Enforcing one of them would mean shipping half an intermediary. This crate
 writes no `Vary`, no `Via` and no `Max-Forwards`, and it strips no hop-by-hop

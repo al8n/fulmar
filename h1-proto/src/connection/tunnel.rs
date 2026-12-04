@@ -83,7 +83,7 @@ use crate::{
     latch_read_closed,
     outbound::{
       Declared, INTERIM_STATES_NO_CLOSE, READ_SIDE_ENDED, announces_octets, continue_needs_content,
-      declared, requires_host,
+      declared, requires_host, te_sender_rules,
     },
   },
   error::{Error, H1Error},
@@ -525,6 +525,12 @@ impl core::fmt::Debug for ClientTunnelOutcome<'_> {
 /// that produces one is crate-private, so a consumer that was handed only the
 /// head could not read a request-target at all.
 ///
+/// Both carry `expect_other` as well: RFC 9110 §10.1.1's 417 case, which a
+/// [`General`](super::General) server is handed as
+/// [`Item::ExpectOther`](crate::Item::ExpectOther). A tunnel has no item stream
+/// to hand it over in, so the fact travels with the classification of the
+/// request it belongs to.
+///
 /// `#[non_exhaustive]` for the same reason [`ClientTunnelOutcome`] is: these are
 /// classifications this core reports, not a set the RFCs closed.
 #[non_exhaustive]
@@ -539,6 +545,17 @@ pub enum ServerTunnelRequest<'a> {
     request: RequestLine<'a>,
     /// The bytes after it, verbatim: what the client pipelined behind its offer.
     leftover: &'a [u8],
+    /// Whether the request's `Expect` states a member other than
+    /// `100-continue`, or does not parse: RFC 9110 §10.1.1's 417 case, which a
+    /// server MAY answer — in this mode, with [`reject`](Connection::reject).
+    ///
+    /// Read off the same validation General's
+    /// [`Item::ExpectOther`](crate::Item::ExpectOther) is raised from, so a
+    /// driver answering 417 need not read the field again; which member it was
+    /// is in `head`. `false` for an `Expect` stating `100-continue` alone: that
+    /// is the ask [`owes_continue`](Connection::owes_continue) reports, and no
+    /// other member rides beside it.
+    expect_other: bool,
   },
   /// RFC 9110 §9.3.6: a CONNECT naming its tunnel destination in the RFC 9112
   /// §3.2.3 `uri-host ":" port` form.
@@ -550,6 +567,11 @@ pub enum ServerTunnelRequest<'a> {
     request: RequestLine<'a>,
     /// The bytes after it, verbatim: tunnel data the client sent early.
     leftover: &'a [u8],
+    /// Whether the request's `Expect` states a member other than
+    /// `100-continue`, or does not parse — the 417 case, read as on
+    /// [`Upgrade`](Self::Upgrade). `false` for an `Expect` stating
+    /// `100-continue` alone.
+    expect_other: bool,
   },
   /// The head has not all arrived. Consumes 0.
   NeedMore,
@@ -568,29 +590,34 @@ pub enum ServerTunnelRequest<'a> {
 
 impl core::fmt::Debug for ServerTunnelRequest<'_> {
   /// The variant's name, its head and request-line through their own `Debug`,
-  /// which print lengths, and the length of the bytes behind the head; never
-  /// those bytes, which are what the client pipelined behind its request.
+  /// which print lengths, the length of the bytes behind the head, and
+  /// `expect_other` as the bool it is; never those bytes, which are what the
+  /// client pipelined behind its request.
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     match self {
       Self::Upgrade {
         head,
         request,
         leftover,
+        expect_other,
       } => f
         .debug_struct("Upgrade")
         .field("head", head)
         .field("request", request)
         .field("leftover_len", &leftover.len())
+        .field("expect_other", expect_other)
         .finish_non_exhaustive(),
       Self::Connect {
         head,
         request,
         leftover,
+        expect_other,
       } => f
         .debug_struct("Connect")
         .field("head", head)
         .field("request", request)
         .field("leftover_len", &leftover.len())
+        .field("expect_other", expect_other)
         .finish_non_exhaustive(),
       Self::NeedMore => f.write_str("NeedMore"),
       Self::Closed => f.write_str("Closed"),
@@ -1107,6 +1134,13 @@ impl Connection<Client, Tunnel> {
   /// rules are unqualified by version at all. An empty value is the field §3.2
   /// asks for when the target authority is undefined; which authority a non-empty
   /// one names is the caller's, since only it holds the target URI.
+  ///
+  /// A `TE` in `headers` keeps RFC 9112 §7.4's two sender MUSTs, exactly as in
+  /// [`open_request`](Connection::open_request): it names no `chunked` coding,
+  /// and it travels with the `TE` connection option — which an offer states in
+  /// the same `Connection` field as its `upgrade` option, as in `Connection:
+  /// Upgrade, TE`. A `TE` that breaks either rule is [`Error::InvalidState`],
+  /// and nothing is written.
   pub fn open_upgrade<H: Headers + ?Sized>(
     &mut self,
     target: &Target<'_>,
@@ -1118,6 +1152,9 @@ impl Connection<Client, Tunnel> {
       return Err(Error::InvalidState(SWITCH_TARGET_FORM));
     }
     let declared = declared(headers)?;
+    // Ahead of the `Host` and `Expect` rules, as in `open_request`, so the three
+    // request paths name the same fault in a section that breaks several.
+    te_sender_rules(&declared)?;
     requires_host(&declared)?;
     no_content(&declared)?;
     continue_needs_content(&declared, false)?;
@@ -1168,6 +1205,12 @@ impl Connection<Client, Tunnel> {
   /// exemption: §3.2's client MUST is stated over "all HTTP/1.1 request
   /// messages", and RFC 9110 §7.2 wants the authority in a field as well as in
   /// the target so an intermediary that rewrites one still forwards the other.
+  ///
+  /// A `TE` in `headers` keeps RFC 9112 §7.4's two sender MUSTs, as on the other
+  /// two request paths: it names no `chunked` coding, and it travels with the
+  /// `TE` connection option. A CONNECT is exempt from neither, since §7.4 states
+  /// the first over a client and RFC 9110 §10.1.4 the second over a sender of
+  /// the field.
   pub fn open_connect<H: Headers + ?Sized>(
     &mut self,
     host_port: &str,
@@ -1179,10 +1222,12 @@ impl Connection<Client, Tunnel> {
       return Err(Error::InvalidState(CONNECT_NEEDS_A_PORT));
     }
     let declared = declared(headers)?;
+    // Where `open_upgrade` and `open_request` apply it, for the same reason.
+    te_sender_rules(&declared)?;
     requires_host(&declared)?;
     no_content(&declared)?;
     continue_needs_content(&declared, false)?;
-    // §7.8's question, asked where `open_upgrade` asks its own — after the three
+    // §7.8's question, asked where `open_upgrade` asks its own — after the four
     // field rules both openers share — so the two sibling paths decide the same
     // thing at the same point. `open_upgrade` REQUIRES the offer here; this one
     // refuses it, because a CONNECT already states §9.3.6's takeover and this
@@ -1455,6 +1500,12 @@ impl Connection<Server, Tunnel> {
   /// Anything else is a request this connection cannot serve. It latches like
   /// any other violation, and leaves the server owing exactly one answer, which
   /// [`reject`](Self::reject) writes.
+  ///
+  /// Either classification also says whether the request's `Expect` states a
+  /// member other than `100-continue` — RFC 9110 §10.1.1's 417 case, which a
+  /// server MAY answer, here with [`reject`](Self::reject). Stating one does not
+  /// stop the request from classifying: the choice is the driver's, and this
+  /// core suggests no status for it.
   pub fn handle_request<'a>(&mut self, input: &'a [u8]) -> Result<ServerTunnelRequest<'a>, Error> {
     self.idle()?;
     // The bytes are NOT consumed here: they go out with the head they precede,
@@ -1492,7 +1543,7 @@ impl Connection<Server, Tunnel> {
     // One request per tunnel, read in the one exchange it numbers: the view
     // handed out below and the handshake it arms both name it, so this head
     // binds this connection.
-    let (view, request, handshake) = match classify(head, NATIVE_EXCHANGE) {
+    let (view, request, handshake, expect_other) = match classify(head, NATIVE_EXCHANGE) {
       Ok(classified) => classified,
       Err(error) => return Err(self.refuse(error)),
     };
@@ -1502,12 +1553,14 @@ impl Connection<Server, Tunnel> {
         head: view,
         request,
         leftover,
+        expect_other,
       }
     } else {
       ServerTunnelRequest::Upgrade {
         head: view,
         request,
         leftover,
+        expect_other,
       }
     })
   }
@@ -2449,10 +2502,18 @@ fn take_over<Ro>(
 /// `exchange` is the exchange the request is read in. The view that comes back
 /// records it and the handshake is armed with it, so the one is the head the
 /// other binds.
+///
+/// The fourth answer is that validation's `has_other_expect`, RFC 9110
+/// §10.1.1's 417 case, which both classifications hand the driver as
+/// [`ServerTunnelRequest`]'s `expect_other`. It is the same directive General's
+/// `commit_head` raises [`Item::ExpectOther`](crate::Item::ExpectOther) from,
+/// so the two modes cannot come to disagree about one request's expectations.
+/// The handshake does not keep it: nothing this connection refuses or writes
+/// later turns on it.
 fn classify(
   head: &[u8],
   exchange: ExchangeId,
-) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake), H1Error> {
+) -> Result<(HeadView<'_>, RequestLine<'_>, Handshake, bool), H1Error> {
   let view = scan_head(head)?.with_exchange(exchange);
   let request = parse_request_line(view.start_line_bytes())?;
   let (framing, directives) = validate_request(&request, &view)?;
@@ -2517,6 +2578,7 @@ fn classify(
         // WITHOUT reading the digest. See `Handshake::head_digest`.
         head_digest: 0,
       },
+      directives.has_other_expect,
     ));
   }
 
@@ -2552,6 +2614,7 @@ fn classify(
         // with the same fact about the same bytes.
         head_digest: head_digest(view.block()),
       },
+      directives.has_other_expect,
     ));
   }
   Err(H1Error::Framing(NOT_A_HANDSHAKE))

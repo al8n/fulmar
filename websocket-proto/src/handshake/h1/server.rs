@@ -948,10 +948,14 @@ impl ServerHandshake {
       self.take_request();
     }
     let (head, request, leftover) = match outcome {
+      // `expect_other` is left behind: RFC 9110 §10.1.1 makes answering 417 a
+      // server's MAY, RFC 6455 says nothing of `Expect`, and the member is in
+      // the head the application is handed.
       ServerTunnelRequest::Upgrade {
         head,
         request,
         leftover,
+        ..
       } => (head, request, leftover),
       ServerTunnelRequest::NeedMore => return Ok(ServerProgress::NeedMore),
       ServerTunnelRequest::Closed => return Ok(ServerProgress::Closed),

@@ -788,6 +788,12 @@ fn commit_head<'a>(
       // special case anywhere. `Expect` is a request field, and validation
       // already dropped an expectation an HTTP/1.0 request could not state.
       expect_owed: parsed.directives.expect_continue && !decoder.is_refused(),
+      // The 417 case, owed on the same condition. A refused body leaves this
+      // exchange one answer, a final status stating the close, and the refusal
+      // is reported on the very next pull: an item standing between the head
+      // and that refusal would be a second fact about an exchange whose answer
+      // is already set.
+      other_expect_owed: parsed.directives.has_other_expect && !decoder.is_refused(),
       decoder,
     };
   }
@@ -947,6 +953,19 @@ fn body<'a>(it: &mut Items<'a, '_>) -> Result<Step<'a>, Error> {
   // INPUT, so the borrow of the receive state ends here and the state can move
   // below.
   let fed = match it.recv {
+    // RFC 9110 §10.1.1's 417 case, ahead of the `100-continue` ask when the
+    // field states both: a final status that the head alone decides is the
+    // first answer §10.1.1 gives for that ask, so the driver learns of it before
+    // it is asked whether to invite the content.
+    RecvState::Body {
+      other_expect_owed: owed,
+      ..
+    } if *owed => {
+      *owed = false;
+      return Ok(Step::Yield(Item::ExpectOther {
+        exchange: exchange.id,
+      }));
+    }
     RecvState::Body {
       expect_owed: owed, ..
     } if *owed => {

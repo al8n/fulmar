@@ -242,6 +242,22 @@ pub enum Event {
   PeerClosed,
   /// The peer reset the request stream with this application error code.
   Reset(u64),
+  /// The peer began a graceful shutdown with a GOAWAY frame (RFC 9114 §5.2), and this
+  /// is the identifier it carried. GOAWAY by itself does not close the connection.
+  ///
+  /// - **From a server** (a client receives this): a client-initiated bidirectional
+  ///   stream ID. Requests on streams at or above it will not be processed, so they
+  ///   may be retried on a new connection; those below it may still complete. No new
+  ///   request may be opened on this connection (`Error::GoingAway`).
+  /// - **From a client** (a server receives this): a push ID. This crate never enables
+  ///   server push, so the server has nothing to stop and only reports it.
+  ///
+  /// Raised for the first GOAWAY and for each that lowers the identifier; a repeat of
+  /// the current one raises nothing. At most one is queued at a time: a lower
+  /// identifier that arrives before the driver polled the last one replaces it in
+  /// place, so a peer cannot fill the queue with them. `Connection::peer_goaway` holds
+  /// the current identifier.
+  GoAway(u64),
   /// A terminal connection-level HTTP/3 error; the driver closes the connection.
   ConnError(crate::error::H3Error),
 }

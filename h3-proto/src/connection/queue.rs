@@ -96,6 +96,31 @@ where
     }
   }
 
+  /// Overwrites the first queued item that `supersedes` selects with `item`, keeping
+  /// that item's place in the FIFO, or pushes `item` to the back when none is selected
+  /// (returning `Err(item)` if the queue is full). A signal whose newer value replaces
+  /// its own undelivered predecessor therefore holds at most one slot however often it
+  /// recurs.
+  pub(crate) fn replace_or_push(
+    &mut self,
+    item: T,
+    supersedes: impl Fn(&T) -> bool,
+  ) -> Result<(), T> {
+    let capacity = self.slots.as_mut().len();
+    // Only the live window `head..head + len` holds queued items; `len <= capacity`
+    // and `head < capacity` whenever `len > 0`, so `wrap_add`'s preconditions hold.
+    for offset in 0..self.len {
+      let index = wrap_add(self.head, offset, capacity);
+      if let Some(Some(queued)) = self.slots.as_mut().get_mut(index)
+        && supersedes(queued)
+      {
+        *queued = item;
+        return Ok(());
+      }
+    }
+    self.push(item)
+  }
+
   /// Pops the front item, or `None` if empty.
   pub(crate) fn pop(&mut self) -> Option<T> {
     if self.len == 0 {

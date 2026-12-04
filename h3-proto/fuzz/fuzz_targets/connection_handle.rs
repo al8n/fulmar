@@ -75,4 +75,28 @@ fuzz_target!(|data: &[u8]| {
   let _ = server.send_response(sid, resp_headers, true);
   while server.poll_transmit().is_some() {}
   while server.poll_event().is_some() {}
+
+  // ── 4) The peer control stream after SETTINGS: GOAWAY and every other frame. ──
+  // The fuzz data continues each role's peer control stream, so GOAWAY's payload
+  // parse, its identifier checks (the client's stream-ID form, the ordering rule)
+  // and the GOAWAY gate on a later request all run on arbitrary bytes.
+  let mut client = Connection::<Client, General>::new();
+  let _ = client.start();
+  for bytes in [PEER_SETTINGS, data] {
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), bytes, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+  }
+  let _ = client.open_request(StreamId::new(8), req_headers);
+  while client.poll_transmit().is_some() {}
+  while client.poll_event().is_some() {}
+  let mut server = Connection::<Server, General>::new();
+  let _ = server.start();
+  for bytes in [PEER_SETTINGS, data] {
+    if let Ok(mut frames) = server.handle_stream(StreamId::new(2), bytes, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+  }
+  while server.poll_transmit().is_some() {}
+  while server.poll_event().is_some() {}
 });

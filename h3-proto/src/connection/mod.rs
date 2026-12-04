@@ -1383,9 +1383,18 @@ enum CtrlCur {
   None,
   /// Accumulating the first SETTINGS frame's payload into `payload[..acc]`.
   Settings { remaining: u64, acc: usize },
-  /// Discarding a skipped payload: GOAWAY, a server-side MAX_PUSH_ID, or a
-  /// GREASE / unknown frame. (CANCEL_PUSH and a client-side MAX_PUSH_ID are
-  /// rejected, not skipped — see [`ControlState::begin_frame`].)
+  /// Accumulating a GOAWAY frame's payload — one varint, so at most
+  /// [`frame::GOAWAY_PAYLOAD_CAP`] bytes — into `buf[..acc]`, with `remaining`
+  /// bytes still to come. The counters are `u8` so the variant stays within the
+  /// width the SETTINGS one already gives the enum.
+  GoAway {
+    buf: [u8; frame::GOAWAY_PAYLOAD_CAP],
+    acc: u8,
+    remaining: u8,
+  },
+  /// Discarding a skipped payload: a server-side MAX_PUSH_ID, or a GREASE /
+  /// unknown frame. (CANCEL_PUSH and a client-side MAX_PUSH_ID are rejected, not
+  /// skipped — see [`ControlState::begin_frame`].)
   Skip { remaining: u64 },
 }
 
@@ -1400,16 +1409,26 @@ enum CtrlCur {
 ///   ever valid).
 /// - MAX_PUSH_ID → [`H3Error::FrameUnexpected`] for a client (it is client→server
 ///   only); skipped for a server (valid; we just never push).
-/// - GOAWAY → skipped (graceful shutdown is a v1 limitation: accepted-and-ignored).
+/// - GOAWAY → parsed (RFC 9114 §5.2 / §7.2.6). Its payload must be exactly one
+///   varint, else [`H3Error::FrameError`] (RFC 9114 §7.1). A client also requires a
+///   client-initiated bidirectional stream ID, and neither role accepts an
+///   identifier larger than the last one, else [`H3Error::IdError`] — see
+///   [`accept_goaway`](Self::accept_goaway). The current (lowest) identifier is kept
+///   in `goaway`.
 /// - GREASE / unknown frames → skipped.
 ///
-/// Bounded and no-alloc: a frame header buffers in `hdr_buf` and the SETTINGS
-/// payload in `payload`. An oversize frame header is a graceful
-/// [`H3Error::FrameError`]; a SETTINGS payload over the configured buffer
-/// capacity is [`H3Error::ExcessiveLoad`] (an excessive-load policy). Neither
-/// panics. The default payload storage follows [`DefaultCtrlBuf`].
+/// Bounded and no-alloc: a frame header buffers in `hdr_buf`, the SETTINGS
+/// payload in `payload`, and a GOAWAY payload in its [`CtrlCur::GoAway`] state. An
+/// oversize frame header is a graceful [`H3Error::FrameError`]; a SETTINGS payload
+/// over the configured buffer capacity is [`H3Error::ExcessiveLoad`] (an
+/// excessive-load policy). Neither panics. The default payload storage follows
+/// [`DefaultCtrlBuf`].
 struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
   settings_seen: bool,
+  /// The identifier of the peer's most recent GOAWAY — the lowest it has sent,
+  /// since a larger one is rejected — or `None` before any. Read by
+  /// [`Connection::peer_goaway`] and the new-request gates.
+  goaway: Option<u64>,
   cur: CtrlCur,
   hdr_buf: [u8; CTRL_HDR_CAP],
   hdr_len: usize,
@@ -1417,11 +1436,23 @@ struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
   _storage: PhantomData<&'a mut ()>,
 }
 
+/// What one [`ControlState::feed`] call completed on the peer control stream.
+#[derive(Default)]
+struct CtrlFeed {
+  /// The peer's SETTINGS, from the call whose bytes completed that frame (at most
+  /// once per connection).
+  settings: Option<Settings>,
+  /// The peer's GOAWAY identifier, when a GOAWAY frame in this call set or lowered
+  /// it; the lowest, if several did.
+  goaway: Option<u64>,
+}
+
 impl<B> ControlState<'_, B> {
   /// A fresh parser backed by caller-provided SETTINGS payload storage.
   fn with_buffer(payload: B) -> Self {
     Self {
       settings_seen: false,
+      goaway: None,
       cur: CtrlCur::None,
       hdr_buf: [0u8; CTRL_HDR_CAP],
       hdr_len: 0,
@@ -1430,37 +1461,74 @@ impl<B> ControlState<'_, B> {
     }
   }
 
-  /// Feeds inbound control-stream `bytes`, advancing the frame loop. Returns
-  /// `Ok(Some(settings))` exactly once — when the first (SETTINGS) frame's
-  /// payload completes — and `Ok(None)` otherwise. A protocol violation takes
-  /// precedence over any settings completed earlier in the same call.
+  /// Feeds inbound control-stream `bytes`, advancing the frame loop. The returned
+  /// [`CtrlFeed`] carries the peer's SETTINGS exactly once — from the call that
+  /// completes the first (SETTINGS) frame's payload — and the GOAWAY identifier
+  /// whenever a GOAWAY frame completed in this call set or lowered it. A protocol
+  /// violation takes precedence over anything completed earlier in the same call.
   ///
-  /// `is_client` selects the role-dependent frame-placement policy (RFC 9114
-  /// §7.2): a client rejects `MAX_PUSH_ID` (it is client→server only), a server
-  /// accepts-and-skips it.
-  fn feed(&mut self, is_client: bool, bytes: &[u8]) -> Result<Option<Settings>, H3Error>
+  /// `is_client` selects the role-dependent policy (RFC 9114 §7.2): a client rejects
+  /// `MAX_PUSH_ID` (it is client→server only), a server accepts-and-skips it; and a
+  /// client requires a GOAWAY to carry a client-initiated bidirectional stream ID.
+  fn feed(&mut self, is_client: bool, bytes: &[u8]) -> Result<CtrlFeed, H3Error>
   where
     B: AsMut<[u8]>,
   {
     let mut pos = 0usize;
-    let mut decoded = None;
+    let mut fed = CtrlFeed::default();
     loop {
       match self.cur {
         CtrlCur::None => match self.read_header(bytes, &mut pos)? {
-          None => return Ok(decoded), // header not yet complete
+          None => return Ok(fed), // header not yet complete
           Some(hdr) => self.begin_frame(is_client, hdr)?,
         },
         CtrlCur::Settings { remaining, acc } => {
           match Self::take_into(self.payload.as_mut(), acc, remaining, bytes, &mut pos)? {
             FramePart::More { remaining, acc } => {
               self.cur = CtrlCur::Settings { remaining, acc };
-              return Ok(decoded);
+              return Ok(fed);
             }
             FramePart::Done { acc } => {
               let payload = self.payload.as_mut().get(..acc).unwrap_or(&[]);
               let settings =
                 Settings::decode_payload(payload).map_err(|_| H3Error::SettingsError)?;
-              decoded = Some(settings);
+              fed.settings = Some(settings);
+              self.cur = CtrlCur::None;
+            }
+          }
+        }
+        CtrlCur::GoAway {
+          mut buf,
+          acc,
+          remaining,
+        } => {
+          let part = Self::take_into(
+            &mut buf,
+            usize::from(acc),
+            u64::from(remaining),
+            bytes,
+            &mut pos,
+          )?;
+          match part {
+            FramePart::More { remaining, acc } => {
+              // Both counters stay within the 8-byte payload `begin_frame` admitted,
+              // so they fit `u8` again; a failed conversion is unreachable and reads
+              // as a malformed frame rather than a panic.
+              let (Ok(acc), Ok(remaining)) = (u8::try_from(acc), u8::try_from(remaining)) else {
+                return Err(H3Error::FrameError);
+              };
+              self.cur = CtrlCur::GoAway {
+                buf,
+                acc,
+                remaining,
+              };
+              return Ok(fed);
+            }
+            FramePart::Done { acc } => {
+              let id = frame::decode_goaway(buf.get(..acc).unwrap_or(&[]))?;
+              if self.accept_goaway(is_client, id)? {
+                fed.goaway = Some(id);
+              }
               self.cur = CtrlCur::None;
             }
           }
@@ -1468,10 +1536,36 @@ impl<B> ControlState<'_, B> {
         CtrlCur::Skip { remaining } => match Self::skip(remaining, bytes, &mut pos) {
           Some(remaining) => {
             self.cur = CtrlCur::Skip { remaining };
-            return Ok(decoded);
+            return Ok(fed);
           }
           None => self.cur = CtrlCur::None,
         },
+      }
+    }
+  }
+
+  /// Applies the identifier `id` of a peer GOAWAY whose payload decoded, returning
+  /// whether it set or lowered the limit — `false` for a repeat of the current one.
+  ///
+  /// - **Type.** A server's GOAWAY, which only a client receives, carries a
+  ///   client-initiated bidirectional stream ID: its two low bits are clear
+  ///   (RFC 9000 §2.1). RFC 9114 §7.2.6: "A client MUST treat receipt of a GOAWAY
+  ///   frame containing a stream ID of any other type as a connection error of type
+  ///   H3_ID_ERROR." A client's GOAWAY carries a push ID, which has no such form.
+  /// - **Order.** RFC 9114 §5.2: "Receiving a GOAWAY containing a larger identifier
+  ///   than previously received MUST be treated as a connection error of type
+  ///   H3_ID_ERROR." The same identifier again changes nothing; a smaller one
+  ///   narrows the limit.
+  fn accept_goaway(&mut self, is_client: bool, id: u64) -> Result<bool, H3Error> {
+    if is_client && !is_client_bidi(id) {
+      return Err(H3Error::IdError);
+    }
+    match self.goaway {
+      Some(last) if id > last => Err(H3Error::IdError),
+      Some(last) if id == last => Ok(false),
+      _ => {
+        self.goaway = Some(id);
+        Ok(true)
       }
     }
   }
@@ -1551,11 +1645,21 @@ impl<B> ControlState<'_, B> {
         };
         Ok(())
       }
-      // GOAWAY (RFC 9114 §7.2.6): graceful shutdown is not modeled by this tunnel
-      // core (a v1 limitation), so it is accepted and its payload skipped.
+      // GOAWAY (RFC 9114 §7.2.6): the payload is one varint, so 1 to 8 bytes. An
+      // empty payload ends before that field and a longer one carries bytes after
+      // it — both H3_FRAME_ERROR (RFC 9114 §7.1) — so they are rejected here without
+      // buffering. Within the range, the varint's own width is checked against the
+      // length once the payload is in (`frame::decode_goaway`).
       frame::FrameKind::GoAway => {
-        self.cur = CtrlCur::Skip {
-          remaining: hdr.length(),
+        let remaining = usize::try_from(hdr.length())
+          .ok()
+          .filter(|len| (1..=frame::GOAWAY_PAYLOAD_CAP).contains(len))
+          .and_then(|len| u8::try_from(len).ok())
+          .ok_or(H3Error::FrameError)?;
+        self.cur = CtrlCur::GoAway {
+          buf: [0u8; frame::GOAWAY_PAYLOAD_CAP],
+          acc: 0,
+          remaining,
         };
         Ok(())
       }
@@ -1778,7 +1882,10 @@ enum SendGuard<T> {
 /// OBSERVED — yielded to the driver via [`Frames::next`], not merely decoded),
 /// `tunnel_established` (the tunnel reached `Open` — gates yielding [`Frame::Data`],
 /// and stays `true` across a later `Closing`), `tunnel_id` / `roles` / `uni` /
-/// `close_pending`.
+/// `close_pending`, and the peer's GOAWAY identifier
+/// ([`peer_goaway`](Self::peer_goaway)). A GOAWAY is not a phase: it changes none
+/// (it does not by itself close the connection, RFC 9114 §7.2.6); it only stops the
+/// client opening new requests ([`Error::GoingAway`]).
 ///
 /// ## Transitions (the only places the phase changes)
 ///
@@ -1804,7 +1911,7 @@ enum SendGuard<T> {
 /// | operation | `Created` | `Handshaking` | `Open` | `Closing` / `Failed` |
 /// |---|---|---|---|---|
 /// | [`start`](Self::start) | enqueue setup → `Handshaking` (ring full → `WouldBlock`) | no-op `Ok` | no-op `Ok` | `Err(Closed)` |
-/// | [`open_with`](Self::open_with) (client) | `Err(Closed)` | no peer SETTINGS → `WouldBlock`; not opted in → `ExtendedConnectUnsupported`; else send (field-size; `request_sent` ⇒ no-op `Ok`) | `request_sent` ⇒ no-op `Ok` | `Err(Closed)` |
+/// | [`open_with`](Self::open_with) (client) | `Err(Closed)` | `request_sent` ⇒ no-op `Ok`; peer GOAWAY → `GoingAway`; no peer SETTINGS → `WouldBlock`; not opted in → `ExtendedConnectUnsupported`; else send (field-size) | `request_sent` ⇒ no-op `Ok` | `Err(Closed)` |
 /// | [`accept_with`](Self::accept_with) (server) | `Err(Closed)` | no `request_received` / no peer SETTINGS → `WouldBlock`; else send + establish (field-size) | no-op `Ok` (response already sent) | `Err(Closed)` |
 /// | [`send_data`](Self::send_data) | `Err(Closed)` | `Err(Closed)` | send (no request stream → `Closed`; oversize → `FrameError`; full ring → `WouldBlock`) | `Err(Closed)` |
 /// | [`close`](Self::close) | → `Closing` (+ deferred FIN) | → `Closing` (+ FIN) | → `Closing` (+ FIN) | no-op |
@@ -1983,9 +2090,9 @@ pub struct Connection<
   /// streams the peer opens are tracked in `uni` instead.
   roles: [Option<StreamId>; ROLE_COUNT],
   /// The peer control stream's continuous frame parser (SETTINGS first, then a
-  /// role-aware policy for the push frames; GOAWAY / GREASE skipped; DATA /
-  /// HEADERS / PUSH_PROMISE / reserved / duplicate SETTINGS rejected). See
-  /// [`ControlState`].
+  /// role-aware policy for the push frames; GOAWAY parsed and checked, its
+  /// identifier kept; GREASE skipped; DATA / HEADERS / PUSH_PROMISE / reserved /
+  /// duplicate SETTINGS rejected). See [`ControlState`].
   ctrl: ControlState<'ctrl, CtrlBuf>,
   /// Every inbound (peer-opened) uni stream we are tracking, by id → state.
   /// Bounded at [`UNI_CAP`]; a stream occupies a slot from its first byte
@@ -2286,6 +2393,33 @@ where
   /// gracefully with [`H3Error::FrameError`]).
   pub const fn peer_settings(&self) -> Option<Settings> {
     self.settings_peer
+  }
+
+  /// The identifier the peer's GOAWAY carried (RFC 9114 §5.2), or `None` before the
+  /// peer sent one. If it sent several this is the latest, which is also the lowest:
+  /// an identifier larger than the last is rejected as [`H3Error::IdError`].
+  ///
+  /// - **From a server** (read by a client): a client-initiated bidirectional stream
+  ///   ID. Requests on streams at or above it will not be processed and may be
+  ///   retried on a new connection; those below it may still complete. Once this is
+  ///   `Some` no new request may be opened here:
+  ///   [`open_with`](Connection::open_with) and
+  ///   [`open_request`](Connection::open_request) return [`Error::GoingAway`].
+  /// - **From a client** (read by a server): a push ID. This crate never enables
+  ///   push, so the server has nothing to stop.
+  ///
+  /// Comparing it with a request stream reads that stream's [`StreamId`] as its QUIC
+  /// stream ID (RFC 9000 §2.1), so a driver that relies on it must hand the core the
+  /// real QUIC stream IDs. [`Event::GoAway`] announces each change.
+  pub const fn peer_goaway(&self) -> Option<u64> {
+    self.ctrl.goaway
+  }
+
+  /// Whether this connection takes no new requests because it is shutting down
+  /// (RFC 9114 §5.2): the peer's GOAWAY arrived. The client's request-opening paths
+  /// refuse with [`Error::GoingAway`] from then on.
+  const fn going_away(&self) -> bool {
+    self.ctrl.goaway.is_some()
   }
 
   /// Whether the CONNECT HEADERS exchange has completed (the tunnel is open).
@@ -2902,16 +3036,30 @@ where
   /// placement policy is role-aware (see [`ControlState`]): DATA / HEADERS /
   /// PUSH_PROMISE / an HTTP/2-reserved type / a second SETTINGS are protocol
   /// violations, CANCEL_PUSH is [`H3Error::IdError`], a client rejects MAX_PUSH_ID
-  /// (a server skips it), and GOAWAY / GREASE / unknown frames are skipped. When
-  /// the first SETTINGS frame completes its payload is decoded and stored; the
-  /// client then observes [`peer_settings`](Self::peer_settings) becoming `Some`
-  /// and calls [`open_with`](Self::open_with) to send its CONNECT request.
+  /// (a server skips it), GOAWAY is parsed and checked, and GREASE / unknown frames
+  /// are skipped. When the first SETTINGS frame completes its payload is decoded and
+  /// stored; the client then observes [`peer_settings`](Self::peer_settings)
+  /// becoming `Some` and calls [`open_with`](Self::open_with) to send its CONNECT
+  /// request.
+  ///
+  /// A GOAWAY that sets or lowers the peer's identifier raises [`Event::GoAway`],
+  /// coalesced: an undelivered `GoAway` still in the queue is overwritten in place
+  /// with the lower identifier rather than joined by another, so a peer sending
+  /// GOAWAY after GOAWAY holds at most one event slot and cannot crowd out the
+  /// lifecycle events behind it.
   fn handle_control(&mut self, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
   {
-    if let Some(settings) = self.ctrl.feed(Ro::IS_CLIENT, bytes)? {
+    let fed = self.ctrl.feed(Ro::IS_CLIENT, bytes)?;
+    if let Some(settings) = fed.settings {
       self.settings_peer = Some(settings);
+    }
+    if let Some(id) = fed.goaway {
+      let _ = self.events.replace_or_push(Event::GoAway(id), |queued| {
+        matches!(queued, Event::GoAway(_))
+      });
     }
     Ok(())
   }
@@ -3439,6 +3587,7 @@ where
   fn handle_non_request(&mut self, id: StreamId, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
     UniBuf: AsRef<[UniSlot]> + AsMut<[UniSlot]>,
   {
     // An already-tracked inbound uni stream: route by its recorded role. A
@@ -3477,6 +3626,7 @@ where
   fn dispatch_registered(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error>
   where
     CtrlBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
   {
     match role {
       StreamRole::ControlIn | StreamRole::ControlOut => self.handle_control(bytes),
@@ -4418,6 +4568,11 @@ where
   ///   (the sum over every field of name length + value length + 32 bytes of
   ///   overhead, RFC 9114 §4.2.2) exceeds the peer's advertised
   ///   `MAX_FIELD_SECTION_SIZE`.
+  /// - [`Error::GoingAway`] — the peer sent a GOAWAY (see
+  ///   [`peer_goaway`](Connection::peer_goaway)) before the request was sent, so it
+  ///   must not be sent on this connection (RFC 9114 §5.2): open the tunnel on a new
+  ///   one. A request already sent is in transit and is not withdrawn; the repeat call
+  ///   stays the no-op below.
   ///
   /// On success the request HEADERS frame is enqueued as an `OpenRequest`
   /// transmit; the driver pumps [`poll_transmit`](Connection::poll_transmit) to
@@ -4472,6 +4627,11 @@ where
       // The request is sent exactly once; a repeat is a no-op (only reachable in a
       // non-terminal post-setup phase, so it never resends after a teardown).
       Phase::Handshaking | Phase::Open if self.request_sent => Ok(SendGuard::AlreadyDone),
+      // RFC 9114 §5.2: "Endpoints MUST NOT initiate new requests or promise new pushes
+      // on the connection after receipt of a GOAWAY frame from the peer." Whatever the
+      // identifier, so this does not compare the (not yet known) stream id against it.
+      // Definitive, so it is checked before the retriable SETTINGS gate below.
+      Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
       Phase::Handshaking | Phase::Open => {
         // The peer's SETTINGS gate the request: the RFC 8441 opt-in and the peer's
         // MAX_FIELD_SECTION_SIZE are both checked synchronously here at send time.
@@ -4532,6 +4692,11 @@ where
   ///   exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2). The
   ///   HEADERS are encoded BEFORE the stream is registered, so a size failure leaves no
   ///   entry and does not consume the construction-time recv-buffer seed.
+  /// - [`Error::GoingAway`] — the peer sent a GOAWAY (see
+  ///   [`peer_goaway`](Connection::peer_goaway)), so no new request may be opened on
+  ///   this connection, whatever `id` is (RFC 9114 §5.2). Nothing is registered or
+  ///   enqueued; open the request on a new connection. Requests opened before the
+  ///   GOAWAY arrived are in transit and continue.
   /// - [`Error::Protocol`]`(`[`H3Error::StreamCreation`]`)` — `id` cannot be opened
   ///   because it is single-use and already spent:
   ///   - it is ALREADY a tracked LIVE request stream (a duplicate / retried open). Its
@@ -4639,6 +4804,9 @@ where
       // Terminal, or setup not yet run: the request must not be sent (mirrors
       // `guard_open`'s `Closing`/`Failed`/`Created` arms).
       Phase::Closing | Phase::Failed | Phase::Created => Err(Error::Closed),
+      // No new request after the peer's GOAWAY, at any id (RFC 9114 §5.2; see
+      // `guard_open`). Definitive, so ahead of the retriable SETTINGS gate.
+      Phase::Handshaking | Phase::Open if self.going_away() => Err(Error::GoingAway),
       // The peer's SETTINGS gate the request for its `MAX_FIELD_SECTION_SIZE`; until
       // they arrive, block and retry. No `enable_connect_protocol` check.
       Phase::Handshaking | Phase::Open => {
@@ -5300,6 +5468,13 @@ const fn classify_stream_type(ty: u64) -> Result<UniRole, H3Error> {
     STREAM_TYPE_QPACK_DEC => UniRole::QpackDecIn,
     _ => UniRole::Ignored,
   })
+}
+
+/// Whether `id` is a client-initiated bidirectional QUIC stream ID — the kind every
+/// HTTP/3 request stream is (RFC 9114 §6.1) — read from its two low bits, both clear
+/// for that kind (RFC 9000 §2.1).
+const fn is_client_bidi(id: u64) -> bool {
+  (id & 0x03) == 0
 }
 
 /// The inverse of [`StreamRole::index`].

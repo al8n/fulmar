@@ -21,12 +21,13 @@
 //! `negotiation::accept_language`, `negotiation::accept_charset`,
 //! `negotiation::vary`, `negotiation::encoding_acceptability`,
 //! `multipart::Framer`, `range::multipart::ByteRangesReader`,
-//! `media::mime_content_type`, `method::is_safe` and `method::is_idempotent`
-//! are each link-checked via `#[no_panic]` shims — the join-aware RFC 9110
-//! §5.6.1 list walk, whose cursors run over borrowed field lines the caller
-//! supplies, whose member boundaries cross the §5.2 join, and whose `parameter`
-//! production is chosen per field (§5.6.6's or §10.1.4's) and driven here as an
-//! OPAQUE argument so that both arms are proved rather than one folded away;
+//! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent` and
+//! `grammar::comment_end` are each link-checked via `#[no_panic]` shims — the
+//! join-aware RFC 9110 §5.6.1 list walk, whose cursors run over borrowed field
+//! lines the caller supplies, whose member boundaries cross the §5.2 join, and
+//! whose `parameter` production is chosen per field (§5.6.6's or §10.1.4's)
+//! and driven here as an OPAQUE argument so that both arms are proved rather
+//! than one folded away;
 //! the §12.4.2 `qvalue` reader, whose position-scaled accumulation is this
 //! crate's only checked accumulation; the §12.5.1 weight selection, driven over
 //! the whole walk (the field's lines and the §5.2 join between them, the range
@@ -51,7 +52,8 @@
 //! other reader of a MIME body part share, over the line-break refusal in front
 //! of its walk and the RFC 822 lexis behind it. And RFC 9110 §9.2's two method
 //! tables, each a comparison of the method token against the methods RFC 9110
-//! defines.
+//! defines. And §5.6.5's comment walk, whose nesting is a bounded counter
+//! rather than a recursion.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -225,7 +227,9 @@ use http_semantics::{
   date::{
     DateError, HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from,
   },
-  grammar::{ParamSyntax, ParamValue, parameterised_list},
+  grammar::{
+    CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, parameterised_list,
+  },
   media::{media_type, mime_content_type, weight_for},
   method::{is_idempotent, is_safe},
   multipart::{Event, Framer, MultipartError},
@@ -2835,6 +2839,57 @@ fn method_properties_are_panic_free() {
       shim_is_idempotent(black_box(method)),
       idempotent,
       "{method:?}"
+    );
+  }
+}
+
+// ── RFC 9110 §5.6.5's comment ─────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `grammar::comment_end` — the nesting walk: the depth counter and
+  /// its bound, the lookahead behind each backslash, and the `ctext` table.
+  ///
+  /// The offset arrives opaque beside the value, so the opening check runs
+  /// against an `at` the optimizer cannot see, one past the end included, and
+  /// the whole answer is returned so neither arm of it can be dropped as dead.
+  fn shim_comment_end(value: &[u8], at: usize) -> Result<usize, CommentError> {
+    comment_end(value, at)
+  }
+}
+
+#[test]
+fn comment_end_is_panic_free() {
+  // The bound, met and passed: `MAX_COMMENT_DEPTH` levels close, and the `(`
+  // that would open one more is refused.
+  let mut deep = [b')'; 2 * (MAX_COMMENT_DEPTH + 1)];
+  deep[..MAX_COMMENT_DEPTH].fill(b'(');
+  let mut deeper = [b')'; 2 * (MAX_COMMENT_DEPTH + 1)];
+  deeper[..=MAX_COMMENT_DEPTH].fill(b'(');
+
+  for (value, at, want) in [
+    (&deep[..2 * MAX_COMMENT_DEPTH], 0, Ok(2 * MAX_COMMENT_DEPTH)),
+    (&deeper[..], 0, Err(CommentError::TooDeep)),
+    // Text of every kind, an escaped parenthesis inside a nested level, and
+    // the bytes behind the comment, which it does not read.
+    (b"(a (b\\)c) d) e".as_slice(), 0, Ok(12)),
+    (b"x (\t\x80\\\xff\"y)", 2, Ok(10)),
+    (b"()", 0, Ok(2)),
+    // Every refusal: a backslash at the end, a level left open, a CTL bare and
+    // behind a backslash, DEL, no `(` at all, and an offset past the value.
+    (b"(a\\", 0, Err(CommentError::Unterminated)),
+    (b"((a)", 0, Err(CommentError::Unterminated)),
+    (b"(\x00)", 0, Err(CommentError::InvalidOctet)),
+    (b"(\\\x01)", 0, Err(CommentError::InvalidOctet)),
+    (b"(\x7f)", 0, Err(CommentError::InvalidOctet)),
+    (b"a", 0, Err(CommentError::NotAComment)),
+    (b"", 0, Err(CommentError::NotAComment)),
+    (b"(a)", 3, Err(CommentError::NotAComment)),
+    (b"(a)", usize::MAX, Err(CommentError::NotAComment)),
+  ] {
+    assert_eq!(
+      shim_comment_end(black_box(value), black_box(at)),
+      want,
+      "{value:?} at {at}"
     );
   }
 }

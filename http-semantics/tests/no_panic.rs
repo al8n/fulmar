@@ -23,12 +23,13 @@
 //! `multipart::Framer`, `range::multipart::ByteRangesReader`,
 //! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
 //! `grammar::comment_end`, `range::AcceptRanges`,
-//! `forwarding::parse_max_forwards` and `forwarding::MaxForwards::decide` are
-//! each link-checked via `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1
-//! list walk, whose cursors run over borrowed field lines the caller supplies,
-//! whose member boundaries cross the §5.2 join, and whose `parameter`
-//! production is chosen per field (§5.6.6's or §10.1.4's) and driven here as an
-//! OPAQUE argument so that both arms are proved rather than one folded away;
+//! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide` and
+//! `forwarding::via` are each link-checked via `#[no_panic]` shims — the
+//! join-aware RFC 9110 §5.6.1 list walk, whose cursors run over borrowed field
+//! lines the caller supplies, whose member boundaries cross the §5.2 join, and
+//! whose `parameter` production is chosen per field (§5.6.6's or §10.1.4's)
+//! and driven here as an OPAQUE argument so that both arms are proved rather
+//! than one folded away;
 //! the §12.4.2 `qvalue` reader, whose position-scaled accumulation is this
 //! crate's only checked accumulation; the §12.5.1 weight selection, driven over
 //! the whole walk (the field's lines and the §5.2 join between them, the range
@@ -57,7 +58,8 @@
 //! rather than a recursion. And §14.3's `Accept-Ranges`, its parse and the
 //! second walk of the field's lines that hands its units back. And §7.6.2's
 //! `Max-Forwards`: the reader's checked fold, and the forwarding rule's checked
-//! decrement and clamp.
+//! decrement and clamp. And §7.6.3's `Via` walk, whose members end at a comma
+//! the comment reader has not claimed.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -231,7 +233,7 @@ use http_semantics::{
   date::{
     DateError, HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from,
   },
-  forwarding::{MaxForwards, MaxForwardsError, parse_max_forwards},
+  forwarding::{MaxForwards, MaxForwardsError, parse_max_forwards, via},
   grammar::{
     CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, parameterised_list,
   },
@@ -2990,6 +2992,57 @@ fn max_forwards_is_panic_free() {
       want,
       "{method} {received} {maximum}"
     );
+  }
+}
+
+// ── RFC 9110 §7.6.3's `Via` ───────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `forwarding::via` — the member walk across the field's lines,
+  /// the two halves of the protocol, the `received-by` and its port, and the
+  /// comment read to its close by `grammar::comment_end`.
+  ///
+  /// Returns the length of every part it was handed, so no part of the walk
+  /// can be dropped as dead, and stops at the first fault the walk reports.
+  fn shim_via(lines: &[&[u8]]) -> usize {
+    let mut seen = 0usize;
+    for member in via(lines.iter().copied()) {
+      let Ok(member) = member else { break };
+      seen = seen.wrapping_add(member.protocol_name().map_or(0, str::len));
+      seen = seen.wrapping_add(member.protocol_version().len());
+      seen = seen.wrapping_add(member.pseudonym().len());
+      seen = seen.wrapping_add(member.port().map_or(0, str::len));
+      seen = seen.wrapping_add(member.comment().map_or(0, <[u8]>::len));
+    }
+    seen
+  }
+}
+
+#[test]
+fn via_is_panic_free() {
+  for (lines, want) in [
+    // RFC 9110 §7.6.3's first example, then every part a member may write, a
+    // comment holding a nested level, an escape and a comma, and members on
+    // several lines with empty elements between them.
+    (
+      &[b"1.0 fred, 1.1 p.example.net".as_slice()][..],
+      3 + 4 + 3 + 13,
+    ),
+    (
+      &[b"HTTP/1.1 proxy:8080 (a (b) c\\), d)"],
+      4 + 3 + 5 + 4 + 14,
+    ),
+    (&[b" , 1.0 a", b"", b"2 b ,"], 3 + 1 + 1 + 1),
+    // Refused at the first member, so nothing is read: no received-by, an
+    // IPv6 literal, a comment left open on the last line and one left open
+    // where another line follows.
+    (&[b"1.1"], 0),
+    (&[b"1.1 [::1]"], 0),
+    (&[b"1.1 fred (a"], 0),
+    (&[b"1.1 fred (a", b"b)"], 0),
+    (&[], 0),
+  ] {
+    assert_eq!(shim_via(black_box(lines)), want, "{lines:?}");
   }
 }
 

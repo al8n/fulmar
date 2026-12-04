@@ -845,6 +845,78 @@ fn a_recipient_ignores_the_empty_elements_a_sender_may_not_write() {
   );
 }
 
+/// Folds `lines` into one list, the way the send side's walk does.
+fn folded(lines: &[&[u8]]) -> CodingList {
+  let mut list = CodingList::new();
+  for line in lines {
+    list.push(line);
+  }
+  list
+}
+
+// The two questions the send side asks of a `TE` list. `names_chunked` reads a
+// member's NAME and nothing else: not a parameter value, not a quoted string's
+// content however the field lines cut it, and nothing at all from a value that
+// did not parse. `stray_comma` is `empty_element` without the empty VALUE, which
+// RFC 9112 §7.4 prints as `TE:` — and two empty lines are not that value, since
+// RFC 9110 §5.2 joins them with a comma.
+#[test]
+fn a_te_list_is_asked_for_a_chunked_name_and_a_stray_comma() {
+  for named in [
+    &[b"chunked".as_slice()][..],
+    &[b"Chunked;q=0.5"],
+    &[b"trailers, deflate, CHUNKED"],
+    &[b"gzip", b"chunked"],
+    &[b"gzip;p=\"a\"", b"chunked"],
+  ] {
+    assert!(folded(named).names_chunked(), "{named:?}");
+  }
+  for unnamed in [
+    &[b"".as_slice()][..],
+    &[b"trailers, deflate;q=0.5"],
+    &[b"gzip;p=chunked"],
+    &[b"gzip;p=\"a, chunked\""],
+    &[b"gzip;p=\"a", b"chunked\""],
+    // Unparsed, so nothing is concluded from the `chunked` in front of the fault.
+    &[b"chunked, @"],
+    &[b"chunked;p=\"a"],
+  ] {
+    assert!(!folded(unnamed).names_chunked(), "{unnamed:?}");
+  }
+
+  for stray in [
+    &[b",".as_slice()][..],
+    &[b",gzip"],
+    &[b"gzip,"],
+    &[b"gzip,,deflate"],
+    &[b"gzip", b""],
+    &[b"", b"gzip"],
+    &[b"", b""],
+  ] {
+    let list = folded(stray);
+    assert!(list.stray_comma(), "{stray:?}");
+    assert!(list.empty_element(), "{stray:?}");
+  }
+  for clean in [
+    &[b"deflate".as_slice()][..],
+    &[b"trailers, deflate;q=0.5"],
+    &[b"gzip", b"deflate"],
+    &[b"gzip;p=\"a", b"b\""],
+  ] {
+    let list = folded(clean);
+    assert!(!list.stray_comma(), "{clean:?}");
+    assert!(!list.empty_element(), "{clean:?}");
+  }
+  // The one value the two answer differently.
+  for empty in [&[b"".as_slice()][..], &[b" \t"]] {
+    let list = folded(empty);
+    assert!(!list.stray_comma(), "{empty:?}");
+    assert!(list.empty_element(), "{empty:?}");
+  }
+  // No field at all is neither.
+  assert!(!CodingList::new().stray_comma());
+}
+
 // THE SEPARATOR IS A CHARACTER, not a boundary the scanner steps over. RFC 9110
 // §5.2 joins the field lines "separated by a comma", and inside an open
 // `quoted-string` that comma is one of the string's own characters — so a

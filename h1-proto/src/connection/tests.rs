@@ -16,8 +16,8 @@ use super::{
     NO_BODY_IN_FLIGHT, NO_SUCCESS_TO_STATE, OFFER_HAS_NO_CONTENT, OVER_SEND, READ_SIDE_ENDED,
     REFUSED_BODY_NEEDS_CLOSE, REFUSED_BODY_TAKES_NO_INTERIM, REFUSED_RESPONSE_ENDS_THE_REQUEST,
     REQUEST_IS_NEVER_CLOSE_DELIMITED, REQUEST_NEEDS_HOST, SENDER_LIST_EMPTY_ELEMENT,
-    TE_NEEDS_HTTP_11, TE_WITHOUT_CHUNKED, UNCHUNKED_HAS_NO_TRAILERS, UNFRAMED_RESPONSE,
-    UPGRADE_NEEDS_TUNNEL,
+    TE_FIELD_NAMES_NO_CHUNKED, TE_FIELD_NEEDS_TE_OPTION, TE_NEEDS_HTTP_11, TE_WITHOUT_CHUNKED,
+    UNCHUNKED_HAS_NO_TRAILERS, UNFRAMED_RESPONSE, UPGRADE_NEEDS_TUNNEL,
   },
   *,
 };
@@ -936,6 +936,309 @@ fn the_offer_gates_report_the_most_fundamental_failure() {
   let mut c = client_general_allowing_upgrade();
   let err = c.open_request("POST", &ORIGIN, half_bodied, BodyPlan::Chunked, &mut out);
   assert!(matches!(err, Err(Error::InvalidState(why)) if why == OFFER_NEEDS_BOTH_HALVES));
+}
+
+// RFC 9112 §7.4's own three examples of TE use, written exactly as given beside
+// the `TE` connection option and refused without it. The EMPTY one is a `TE`
+// too, and the section gives it a meaning of its own: "If the TE field value is
+// empty or if no TE field is present, the only acceptable transfer coding is
+// chunked."
+#[test]
+fn the_rfcs_own_te_examples_go_out_beside_the_te_option() {
+  for (value, wire) in [
+    (
+      b"deflate".as_slice(),
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: deflate\r\n\r\n".as_slice(),
+    ),
+    (
+      b"",
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: \r\n\r\n",
+    ),
+    (
+      b"trailers, deflate;q=0.5",
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: trailers, deflate;q=0.5\r\n\r\n",
+    ),
+  ] {
+    let stated: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut c = client_general();
+    let mut out = [0u8; 128];
+    let n = c
+      .open_request("GET", &ORIGIN, stated, BodyPlan::None, &mut out)
+      .unwrap_or_else(|e| panic!("{value:?}: {e:?}"));
+    assert_eq!(&out[..n], wire);
+
+    let bare: &[(&str, &[u8])] = &[("Host", b"h"), ("TE", value)];
+    let mut c = client_general();
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, bare, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NEEDS_TE_OPTION)),
+      "{value:?}"
+    );
+    assert_eq!(out, [0xAAu8; 128], "{value:?}: a refused open wrote");
+  }
+}
+
+// RFC 9112 §7.4: "A client MUST NOT send the chunked transfer coding name in TE;
+// chunked is always acceptable for HTTP/1.1 recipients." Each value below names
+// `chunked` as a member — in another case, with a weight, behind other codings,
+// or on a second field line RFC 9110 §5.2 joins to the first — and states the
+// `TE` option, so the option is not what any of them fails on.
+#[test]
+fn a_te_naming_chunked_is_refused() {
+  for named in [
+    &[
+      ("Host", b"h".as_slice()),
+      ("Connection", b"TE"),
+      ("TE", b"chunked"),
+    ][..],
+    &[("Host", b"h"), ("Connection", b"TE"), ("TE", b"CHUNKED")],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"TE"),
+      ("TE", b"chunked;q=0.5"),
+    ],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"TE"),
+      ("TE", b"trailers, deflate, Chunked"),
+    ],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"TE"),
+      ("TE", b"gzip"),
+      ("TE", b"chunked"),
+    ],
+  ] {
+    let mut c = client_general();
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, named, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED)),
+      "{named:?}"
+    );
+    assert_eq!(out, [0xAAu8; 128], "{named:?}: a refused open wrote");
+    // Inert: no exchange opened, so a request without the member still goes out.
+    assert!(
+      c.open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
+        .is_ok()
+    );
+  }
+
+  // Both rules broken at once is reported as the member, which is wrong whatever
+  // travels beside it.
+  let both: &[(&str, &[u8])] = &[("Host", b"h"), ("TE", b"chunked")];
+  let mut c = client_general();
+  let mut out = [0u8; 128];
+  assert_eq!(
+    c.open_request("GET", &ORIGIN, both, BodyPlan::None, &mut out),
+    Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+  );
+}
+
+// A coding NAME, found by the walk that delimits a `transfer-coding`: a `chunked`
+// inside a parameter value opens no member, a comma inside a quoted parameter
+// value is data, and RFC 9110 §5.2's join is a comma like any other — so a quoted
+// value spanning two field lines keeps the second line's `chunked` inside it. The
+// refused case is the last of those with the string closed on the first line,
+// where the second line's `chunked` IS a member.
+#[test]
+fn chunked_inside_a_te_parameter_value_names_no_coding() {
+  for (fields, wire) in [
+    (
+      &[
+        ("Host", b"h".as_slice()),
+        ("Connection", b"TE"),
+        ("TE", b"gzip;p=chunked"),
+      ] as &[(&str, &[u8])],
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: gzip;p=chunked\r\n\r\n".as_slice(),
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"gzip;p=\"a, chunked\""),
+      ],
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: gzip;p=\"a, chunked\"\r\n\r\n",
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"gzip;p=\"a"),
+        ("TE", b"chunked\""),
+      ],
+      b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: gzip;p=\"a\r\nTE: chunked\"\r\n\r\n",
+    ),
+  ] {
+    let mut c = client_general();
+    let mut out = [0u8; 128];
+    let n = c
+      .open_request("GET", &ORIGIN, fields, BodyPlan::None, &mut out)
+      .unwrap_or_else(|e| panic!("{fields:?}: {e:?}"));
+    assert_eq!(&out[..n], wire);
+  }
+
+  let closed: &[(&str, &[u8])] = &[
+    ("Host", b"h"),
+    ("Connection", b"TE"),
+    ("TE", b"gzip;p=\"a\""),
+    ("TE", b"chunked"),
+  ];
+  let mut c = client_general();
+  let mut out = [0u8; 128];
+  assert_eq!(
+    c.open_request("GET", &ORIGIN, closed, BodyPlan::None, &mut out),
+    Err(Error::InvalidState(TE_FIELD_NAMES_NO_CHUNKED))
+  );
+}
+
+// RFC 9110 §10.1.4's MUST, read over §7.6.1's `Connection`, whose options are
+// tokens compared without regard to case, and whose field lines RFC 9110 §5.2
+// makes one list — so the option may be spelled in any case and stand on any
+// line, before the `TE` or after it. Refused: a `Connection` naming other
+// options, one naming `close`, and one naming a token that merely begins with
+// `te`.
+#[test]
+fn a_te_travels_with_the_te_connection_option() {
+  for stated in [
+    &[
+      ("Host", b"h".as_slice()),
+      ("Connection", b"te"),
+      ("TE", b"trailers"),
+    ][..],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"keep-alive, Te"),
+      ("TE", b"trailers"),
+    ],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"keep-alive"),
+      ("Connection", b"TE"),
+      ("TE", b"trailers"),
+    ],
+    &[("Host", b"h"), ("TE", b"trailers"), ("Connection", b"TE")],
+  ] {
+    let mut c = client_general();
+    let mut out = [0u8; 160];
+    let opened = c.open_request("GET", &ORIGIN, stated, BodyPlan::None, &mut out);
+    assert!(opened.is_ok(), "{stated:?}: {opened:?}");
+  }
+
+  for missing in [
+    &[("Host", b"h".as_slice()), ("TE", b"trailers")][..],
+    &[
+      ("Host", b"h"),
+      ("Connection", b"keep-alive"),
+      ("TE", b"trailers"),
+    ],
+    &[("Host", b"h"), ("Connection", b"close"), ("TE", b"deflate")],
+    &[("Host", b"h"), ("Connection", b"te-x"), ("TE", b"trailers")],
+  ] {
+    let mut c = client_general();
+    let mut out = [0xAAu8; 160];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, missing, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(TE_FIELD_NEEDS_TE_OPTION)),
+      "{missing:?}"
+    );
+    assert_eq!(out, [0xAAu8; 160], "{missing:?}: a refused open wrote");
+  }
+
+  // The option with no field beside it is no fault: RFC 9110 §7.6.1 says
+  // "Connection options do not always correspond to a field present in the
+  // message".
+  let option_only: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE")];
+  let mut c = client_general();
+  let mut out = [0u8; 128];
+  assert!(
+    c.open_request("GET", &ORIGIN, option_only, BodyPlan::None, &mut out)
+      .is_ok()
+  );
+}
+
+// `TE` is a field the `declared` walk READS now, so it is written in its own
+// grammar and with no empty element, as every field that walk reads is — on
+// every path, Tunnel's `open_upgrade` included. Its EMPTY value stays one a
+// sender may write: RFC 9110 §5.6.1.1 spells a sender's `#element` as
+// `[ 1#element ]`, and RFC 9112 §7.4 prints `TE:` among its examples. Two
+// empty field lines are not that value; RFC 9110 §5.2 joins them into a lone
+// comma.
+#[test]
+fn a_te_is_written_in_its_own_grammar() {
+  for (fields, expected) in [
+    (
+      &[
+        ("Host", b"h".as_slice()),
+        ("Connection", b"TE"),
+        ("TE", b"gzip;"),
+      ] as &[(&str, &[u8])],
+      FIELD_STATES_ITS_GRAMMAR,
+    ),
+    (
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b"gzip;p=\"a")],
+      FIELD_STATES_ITS_GRAMMAR,
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"gzip deflate"),
+      ],
+      FIELD_STATES_ITS_GRAMMAR,
+    ),
+    (
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b",gzip")],
+      SENDER_LIST_EMPTY_ELEMENT,
+    ),
+    (
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b"gzip,")],
+      SENDER_LIST_EMPTY_ELEMENT,
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"gzip"),
+        ("TE", b""),
+      ],
+      SENDER_LIST_EMPTY_ELEMENT,
+    ),
+    (
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b""),
+        ("TE", b""),
+      ],
+      SENDER_LIST_EMPTY_ELEMENT,
+    ),
+  ] {
+    let mut c = client_general();
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, fields, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(expected)),
+      "{fields:?}"
+    );
+    assert_eq!(out, [0xAAu8; 128], "{fields:?}: a refused open wrote");
+  }
+
+  // The walk is every path's, so a Tunnel offer carrying the same value is
+  // refused for the same reason.
+  let offer: &[(&str, &[u8])] = &[
+    ("Host", b"h"),
+    ("Connection", b"Upgrade"),
+    ("Upgrade", b"websocket"),
+    ("TE", b"gzip;"),
+  ];
+  let mut c = Connection::<Client, Tunnel>::new();
+  let mut out = [0u8; 160];
+  assert_eq!(
+    c.open_upgrade(&ORIGIN, offer, &mut out),
+    Err(Error::InvalidState(FIELD_STATES_ITS_GRAMMAR))
+  );
 }
 
 // RFC 9112 §9.6 on this crate's fourth corner: the General client ORIGINATING
@@ -5086,9 +5389,10 @@ fn trailers_refuse_the_fields_that_frame_or_route() {
 
   // `TE` is deliberately NOT in the set, and the boundary is asserted rather than
   // assumed: RFC 9110 §10.1.4's field is hop-by-hop, but this core never
-  // generates or interprets it, so it has no decision a trailer `TE` could
-  // contradict. It falls to §6.5.1's delegated remainder like any other name the
-  // registry governs.
+  // generates it and takes no framing or routing decision from it — the request
+  // path reads one only to refuse a head RFC 9112 §7.4 forbids — so it has no
+  // decision a trailer `TE` could contradict. It falls to §6.5.1's delegated
+  // remainder like any other name the registry governs.
   let (mut c, _) = sending();
   let mut out = [0u8; 128];
   let te: &[(&str, &[u8])] = &[("TE", b"trailers")];

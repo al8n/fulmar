@@ -87,6 +87,14 @@ mod why {
   /// RFC 9110 §10.1.1: "A client MUST NOT generate a 100-continue expectation in
   /// a request that does not include content."
   pub const CONTINUE_NEEDS_CONTENT: &str = "100-continue states a request with content";
+  /// RFC 9112 §7.4: "A client MUST NOT send the chunked transfer coding name in
+  /// TE; chunked is always acceptable for HTTP/1.1 recipients."
+  pub const TE_FIELD_NAMES_NO_CHUNKED: &str =
+    "a TE field does not name the chunked transfer coding";
+  /// RFC 9110 §10.1.4: "A sender of TE MUST also send a `TE` connection option
+  /// within the Connection header field (Section 7.6.1) to inform
+  /// intermediaries not to forward this field."
+  pub const TE_FIELD_NEEDS_TE_OPTION: &str = "a TE field is sent with Connection: TE";
   /// RFC 9112 §6.3 item 4: a `Transfer-Encoding` announcing a body the plan does
   /// not write.
   pub const TE_WITHOUT_CHUNKED: &str = "Transfer-Encoding announces a body the plan does not send";
@@ -1097,6 +1105,21 @@ fn every_interpreted_field_is_written_in_its_own_grammar() {
       why::SENDER_LIST_EMPTY_ELEMENT,
     ),
     (
+      // RFC 9110 §10.1.4's `transfer-parameter` brackets nothing, so a `;`
+      // with no parameter behind it is no `transfer-coding`, on `TE` as on
+      // `Transfer-Encoding`.
+      "a TE coding with an empty parameter slot",
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b"deflate;")],
+      BodyPlan::None,
+      why::FIELD_STATES_ITS_GRAMMAR,
+    ),
+    (
+      "a TE list with a leading empty element",
+      &[("Host", b"h"), ("Connection", b"TE"), ("TE", b",deflate")],
+      BodyPlan::None,
+      why::SENDER_LIST_EMPTY_ELEMENT,
+    ),
+    (
       // The same value split across §5.2's join, which is the same value.
       "a trailing empty element contributed by a second field line",
       &[
@@ -1218,6 +1241,71 @@ fn every_interpreted_field_is_written_in_its_own_grammar() {
       .open_request("POST", &ORIGIN, fields, plan, &mut out)
       .expect(name);
     assert_eq!(&out[..written], wire, "{name}");
+  }
+}
+
+// RFC 9112 §7.4's two sender MUSTs on `TE`, through the public send API. The
+// section's three examples of TE use go out beside the `TE` connection option
+// exactly as given — the empty one included, since "If the TE field value is
+// empty or if no TE field is present, the only acceptable transfer coding is
+// chunked." — and each is refused without the option. A `chunked` member is
+// refused with the option present, so the option is not what it fails on.
+#[test]
+fn a_te_field_keeps_its_two_sender_rules() {
+  for (value, wire) in [
+    (
+      b"deflate".as_slice(),
+      b"GET /r HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: deflate\r\n\r\n".as_slice(),
+    ),
+    (
+      b"",
+      b"GET /r HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: \r\n\r\n",
+    ),
+    (
+      b"trailers, deflate;q=0.5",
+      b"GET /r HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: trailers, deflate;q=0.5\r\n\r\n",
+    ),
+  ] {
+    let stated: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut connection = Connection::<Client, General>::new();
+    let mut out = [SENTINEL; 160];
+    let written = connection
+      .open_request("GET", &ORIGIN, stated, BodyPlan::None, &mut out)
+      .expect("an example RFC 9112 prints, with its option");
+    assert_eq!(&out[..written], wire);
+
+    let bare: &[(&str, &[u8])] = &[("Host", b"h"), ("TE", value)];
+    let mut connection = Connection::<Client, General>::new();
+    let mut out = [SENTINEL; 160];
+    refuses(
+      "a TE example without the TE option",
+      connection.open_request("GET", &ORIGIN, bare, BodyPlan::None, &mut out),
+      why::TE_FIELD_NEEDS_TE_OPTION,
+      &out,
+    );
+  }
+
+  for (name, value) in [
+    ("chunked alone", b"chunked".as_slice()),
+    ("chunked with a weight", b"chunked;q=0.5"),
+    ("chunked behind another coding", b"deflate, Chunked"),
+  ] {
+    let named: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut connection = Connection::<Client, General>::new();
+    let mut out = [SENTINEL; 160];
+    refuses(
+      name,
+      connection.open_request("GET", &ORIGIN, named, BodyPlan::None, &mut out),
+      why::TE_FIELD_NAMES_NO_CHUNKED,
+      &out,
+    );
+    // Inert in the FSM as well as in the buffer.
+    assert!(
+      connection
+        .open_request("GET", &ORIGIN, HOST, BodyPlan::None, &mut out)
+        .is_ok(),
+      "{name}: a refused open spent the exchange"
+    );
   }
 }
 

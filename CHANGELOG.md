@@ -1,5 +1,56 @@
 # UNRELEASED
 
+## `h1-proto` — a request-target's parts, and the RFC 9112 §3.3 target URI
+
+A server routes on the path, and RFC 9112 §3.2.2 makes it accept the
+absolute-form, but `Target::Absolute` held the whole URI and nothing split it:
+a router had to parse again a URI the core had already parsed. §3.3's target
+URI, whose authority comes from `Host` for some forms and never for others, was
+left to every server to rebuild.
+
+### Added
+
+- **`Target::scheme`, `Target::authority` and `Target::path_and_query`**, on
+  every tier: the parts each form carries, borrowed and as sent, and `None` for a
+  part the form does not carry. An absolute-form target is split by the two
+  functions the parser classifies and validates it by, at its first `://` and
+  then at the first `/` or `?`, so the parts are the ones the parser validated.
+  What follows the authority is empty, a path, or a bare `?query`, and the
+  documentation says how a router reads the first and the last: RFC 9110 §4.2.3
+  makes an empty path equivalent to `/` outside an OPTIONS target. `Target`
+  still stores only the URI, so it stays `Copy` at its size and no variant
+  changed.
+- **`target_uri(&target, host, scheme)` and `TargetUri`**, at the crate root and
+  in `head`: RFC 9112 §3.3's reconstruction, on every tier.
+  - An absolute-form target's own scheme and authority, with `Host` and the
+    caller's scheme unused, as §3.2.2 requires of an origin server.
+  - The authority-form target as the authority.
+  - Otherwise the caller's scheme and the `Host` value, where a missing or empty
+    value is the empty authority. The documentation names the call that yields
+    the value from a validated head, `HeadView::header` read as `str`, which on
+    a request head a server connection hands out drops nothing and never meets
+    an invalid `Host`.
+  - The path and query is empty for authority-form and asterisk-form.
+  - `TargetUri` hands over an empty authority and does not decide what §3.3
+    leaves to the server, which may reject the request or apply a configured
+    default. Its `Display` recombines the parts as §3.3's fourth bullet does,
+    and allocates nothing.
+  - `TargetUri`'s `Debug` prints the three parts' lengths and none of the
+    parts, since the authority is the request's host and the path and query
+    can carry a token.
+- **`method` and `negotiation`**, re-exported from `http-semantics` beside
+  `grammar` and `media`, so a caller that names this crate alone reaches RFC 9110
+  §9.2's method properties and §12.5's other four negotiation fields.
+
+### Changed
+
+- **The absolute-form split is two functions** that the parser classifies and
+  validates by and the accessors split by, so the two cannot disagree. The
+  parser's answers, its error offsets and reasons included, are unchanged.
+- **The `no-panic` link proof** runs the accessors and `target_uri` as a release
+  smoke and does not shim them: the split keeps the `core::str` pattern-search
+  branches that already keep the request-line codec out of the link proof.
+
 ## `http-semantics` — `method`, RFC 9110 §9.2's safe and idempotent methods
 
 A client whose connection closed with requests still unanswered decides whether

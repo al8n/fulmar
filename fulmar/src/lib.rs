@@ -34,7 +34,8 @@ pub mod proto {
   #[cfg_attr(docsrs, doc(cfg(feature = "http-semantics")))]
   pub use http_semantics;
 
-  /// Sans-I/O HTTP/1.1 connection state machine (RFC 9110 / RFC 9112).
+  /// Sans-I/O HTTP/1.1 connection state machine (RFC 9110 / RFC 9112), with the
+  /// request-target's parts and RFC 9112 §3.3's target URI.
   #[cfg(feature = "h1-proto")]
   #[cfg_attr(docsrs, doc(cfg(feature = "h1-proto")))]
   pub use h1_proto as h1;

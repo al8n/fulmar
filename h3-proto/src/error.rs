@@ -94,7 +94,9 @@ pub enum H3Error {
   /// `H3_ID_ERROR` (0x0108): the peer used a stream id or push id it was not
   /// permitted to. We never enable server push (we never send `MAX_PUSH_ID`, so
   /// the max push id stays 0), so receiving a push unidirectional stream
-  /// (type 0x01) is this error.
+  /// (type 0x01) is this error. So is a GOAWAY whose identifier is larger than
+  /// the peer's previous one, or one from a server that is not a client-initiated
+  /// bidirectional stream ID (RFC 9114 §5.2 / §7.2.6).
   #[error("H3_ID_ERROR")]
   IdError,
   /// `H3_REQUEST_REJECTED` (0x010b): the request was rejected without being
@@ -179,6 +181,12 @@ pub enum Error {
   /// the limit, so the request/response must not be sent.
   #[error("header field section exceeds the peer's advertised MAX_FIELD_SECTION_SIZE")]
   FieldSectionTooLarge,
+  /// The connection is shutting down gracefully: the peer sent a GOAWAY, so no new
+  /// request may be opened on it (RFC 9114 §5.2). Requests already open continue;
+  /// open the new one on a new connection. Not terminal, and not retriable on this
+  /// connection.
+  #[error("connection is going away (GOAWAY); open new requests on a new connection")]
+  GoingAway,
   /// A connection-level HTTP/3 protocol violation (terminal).
   #[error(transparent)]
   Protocol(#[from] H3Error),

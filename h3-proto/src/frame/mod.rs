@@ -1,11 +1,12 @@
 //! HTTP/3 frame layer (RFC 9114 §7.1): `[type][length][payload]`, where type
 //! and length are QUIC varints. This module owns the *header* (type+length);
-//! payloads are handled by the stream FSM (HEADERS via QPACK, DATA streamed).
+//! payloads are handled by the stream FSM (HEADERS via QPACK, DATA streamed),
+//! except the GOAWAY payload, a single varint, whose codec lives here too.
 
 use derive_more::{IsVariant, TryUnwrap, Unwrap};
 
 use crate::{
-  error::TruncatedDetail,
+  error::{H3Error, TruncatedDetail},
   varint::{self, VarintError},
 };
 
@@ -175,6 +176,24 @@ pub fn decode_header(input: &[u8]) -> Result<(usize, FrameHeader), FrameError> {
   };
   // n0 and n1 are each ≤ 8 (max varint wire size); their sum cannot overflow usize.
   Ok((n0.saturating_add(n1), FrameHeader { kind, length }))
+}
+
+/// The widest a GOAWAY payload can be: one QUIC varint, at most 8 bytes.
+pub(crate) const GOAWAY_PAYLOAD_CAP: usize = 8;
+
+/// Decodes a GOAWAY frame's payload (RFC 9114 §7.2.6) into the stream ID or push ID
+/// it carries.
+///
+/// The payload is exactly one varint, so its length must equal that varint's encoded
+/// width: an empty payload, a truncated varint, or bytes after it are all
+/// [`H3Error::FrameError`] (RFC 9114 §7.1). Whether the identifier is valid for the
+/// sender's role is the receiver's check, not this one's.
+#[inline]
+pub(crate) fn decode_goaway(payload: &[u8]) -> Result<u64, H3Error> {
+  match varint::decode(payload) {
+    Ok((width, id)) if width == payload.len() => Ok(id),
+    _ => Err(H3Error::FrameError),
+  }
 }
 
 // Map a varint Truncated through as a frame Truncated (so the FSM sees "need more").

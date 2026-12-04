@@ -94,7 +94,10 @@ pub(crate) struct HeadDirectives {
   /// Surfaced rather than rejected: 417 is the server's MAY, not a framing
   /// fault, so this core suggests no status for it. The driver is handed it as
   /// [`Item::ExpectOther`](crate::Item::ExpectOther), which `commit_head` in
-  /// `connection::inbound` arms from these directives.
+  /// `connection::inbound` arms from these directives — or, on a tunnel
+  /// server, as the `expect_other` of the
+  /// [`ServerTunnelRequest`](crate::ServerTunnelRequest) that `classify` in
+  /// `connection::tunnel` builds from them.
   ///
   /// Not version-guarded, unlike `expect_continue`: the HTTP/1.0 MUST-ignore
   /// names the `100-continue` expectation, and the 417 sentence names no

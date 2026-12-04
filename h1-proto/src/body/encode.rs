@@ -113,9 +113,11 @@ pub(crate) fn encode_chunk_header(size: u64, out: &mut [u8]) -> Result<usize, Er
 ///
 /// And the boundary, stated so it is not mistaken for an oversight: `TE`
 /// (RFC 9110 §10.1.4) is hop-by-hop and is NOT here. This core never generates
-/// or interprets it — it implements one transfer coding and negotiates none — so
-/// it has no framing or routing decision a trailer `TE` could contradict, and it
-/// falls to §6.5.1's delegated remainder like every other name.
+/// it — it implements one transfer coding and negotiates none — and the request
+/// path reads a caller's `TE` only to refuse a head RFC 9112 §7.4 forbids a
+/// client to send, so there is no framing or routing decision a trailer `TE`
+/// could contradict, and it falls to §6.5.1's delegated remainder like every
+/// other name.
 const FORBIDDEN_TRAILERS: &[&str] = &[
   "Content-Length",
   "Transfer-Encoding",

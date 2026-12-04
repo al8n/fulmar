@@ -247,15 +247,24 @@ impl RecvState {
 pub(crate) mod inflate {
   //! Inbound permessage-deflate decompression (RFC 7692 §7.2.2).
   //!
-  //! Each compressed message is one continuous raw-DEFLATE stream. Per the
-  //! RFC the sender strips the `00 00 FF FF` sync-flush tail before sending,
-  //! so the receiver appends those four octets to the message's final frame
-  //! before inflating. We feed each unmasked frame run through
+  //! A compressed message is a run of DEFLATE blocks whose last one is an
+  //! empty stored block. The sender strips that block's `00 00 FF FF` before
+  //! sending, so the receiver appends those four octets to the message's
+  //! final frame before inflating, and the message then ends between two
+  //! blocks on a byte boundary. We feed each unmasked frame run through
   //! [`miniz_oxide`]'s streaming inflater into a reused output buffer and
-  //! never use [`MZFlush::Finish`]: the stream stays open across messages so
-  //! context takeover (the next message back-referencing this one's window)
-  //! keeps working. Context is reset per message only when the inbound
-  //! direction negotiated `no_context_takeover`.
+  //! never use [`MZFlush::Finish`]: the LZ77 window carries over from one
+  //! message to the next, so context takeover (the next message
+  //! back-referencing this one's output) keeps working. The window is emptied
+  //! per message only when the inbound direction negotiated
+  //! `no_context_takeover`.
+  //!
+  //! A block with BFINAL set ends a raw-DEFLATE stream, but not the message
+  //! and not the window. RFC 7692 §7.2.1 lets a sender flush with such
+  //! blocks, and after one "The next DEFLATE block follows the padded data if
+  //! any". So the decoder is re-armed at the next byte with its window kept,
+  //! and what follows is decoded as further blocks, of this message or of the
+  //! next one.
 
   use miniz_oxide::{
     DataFormat, MZError, MZFlush, MZStatus,
@@ -298,11 +307,6 @@ pub(crate) mod inflate {
     /// Inflated bytes accumulated for the in-progress message (reset when a
     /// message completes), checked against `max_message_size`.
     inflated_total: u64,
-    /// The peer finished its DEFLATE stream with a final block. Set on
-    /// `StreamEnd`; the next message then starts a FRESH stream (a final
-    /// block ends the old one — there is nothing to take context from), and
-    /// any further input for the CURRENT message is malformed.
-    ended: bool,
     /// Test-only: inflated bytes across the connection's whole life, never
     /// reset. See [`inflated_ever`](Self::inflated_ever).
     ///
@@ -331,7 +335,6 @@ pub(crate) mod inflate {
         buf: Vec::new(),
         scratch: [0; INFLATE_CHUNK],
         inflated_total: 0,
-        ended: false,
         #[cfg(all(test, feature = "std"))]
         inflated_ever: 0,
       })
@@ -366,28 +369,40 @@ pub(crate) mod inflate {
     /// message decodes independently.
     pub(crate) fn reset(&mut self) {
       self.state.reset(DataFormat::Raw);
-      self.ended = false;
     }
 
     /// Marks the start of a new message: clears the per-message inflated-byte
-    /// counter. The window persists unless [`reset`](Self::reset) is called —
-    /// EXCEPT after a peer's final block, which ended the DEFLATE stream
-    /// outright: the next message must start a fresh stream regardless of
-    /// context takeover (leaving the inflater in the ended state would
-    /// silently poison every later compressed message).
+    /// counter. The window persists unless [`reset`](Self::reset) is called,
+    /// and that holds after a message whose blocks had BFINAL set as much as
+    /// after any other: RFC 7692 §7.2.2 says that without
+    /// `no_context_takeover` the receiver "MUST decompress each new message
+    /// using the LZ77 sliding window used to process the last compressed
+    /// message". A sender that flushes with final blocks may still take over
+    /// its window (a preset dictionary does it), and emptying ours would
+    /// decode its back-references as zeros without an error.
     pub(crate) fn begin_message(&mut self) {
       self.inflated_total = 0;
-      if self.ended {
-        self.state.reset(DataFormat::Raw);
-        self.ended = false;
-      }
     }
 
     /// Inflates one frame run into `buf` (cleared first). On the message's
-    /// final frame, appends the RFC sync-flush tail and drains the trailing
-    /// block — unless the peer already finished the stream with a final
-    /// block, which makes the tail unnecessary (and illegal to feed into an
-    /// ended stream). Accumulates `inflated_total` and enforces `max`.
+    /// final frame, appends the RFC sync-flush tail and then requires the
+    /// decoder to be between two blocks on a byte boundary. Accumulates
+    /// `inflated_total` and enforces `max`.
+    ///
+    /// The check is what makes decoding the payload and the tail as DEFLATE
+    /// a requirement rather than a hope. A conforming message ends with an
+    /// empty stored block whose last four octets are the tail (RFC 7692
+    /// §7.2.1, steps 2 and 3), whatever blocks precede it, final ones
+    /// included, so after the tail its decoder waits for a block header with
+    /// no bit of one read. A message that leaves the decoder anywhere else
+    /// ends inside a block: a payload cut short, bytes after a final block
+    /// that begin a block and do not finish it, or a final block with nothing
+    /// after it. §7.2.3.4 says of the octet that follows its final block that
+    /// "This octet is necessary to allow the payload to be decompressed in the
+    /// same manner" as other messages, and without it the tail is read as the
+    /// start of a stored block that never ends. Accepting such a message
+    /// would decode the NEXT message as the rest of that block, so it is
+    /// `Corrupt` here, at the message that caused it.
     pub(crate) fn run(
       &mut self,
       data: &[u8],
@@ -396,10 +411,34 @@ pub(crate) mod inflate {
     ) -> Result<(), InflateFail> {
       self.buf.clear();
       self.feed(data, max)?;
-      if final_frame && !self.ended {
+      if final_frame {
         self.feed(&SYNC_TAIL, max)?;
+        if !self.between_blocks() {
+          return Err(InflateFail::Corrupt);
+        }
       }
       Ok(())
+    }
+
+    /// Whether the decoder is between two DEFLATE blocks on a byte boundary:
+    /// waiting for a block header, with no bit of it read.
+    ///
+    /// `block_boundary_state` answers `Some` exactly when the decoder's state
+    /// is the one that reads a block header, and carries the bits it already
+    /// holds of the next byte. miniz documents the method for its
+    /// stop-at-boundary mode; what it reads is the same state after any call
+    /// (miniz_oxide 0.9.1, `inflate/core.rs`, `block_boundary_state`). The
+    /// state is never the decoder's starting one after a `feed`, because the
+    /// last call of every feed runs the decoder past it, a re-armed one
+    /// included. And its one assertion (fewer than 8 bits held) cannot fail
+    /// here: the decoder stops in that state only when a 3-bit header read
+    /// runs out of input, holding at most 2.
+    fn between_blocks(&mut self) -> bool {
+      self
+        .state
+        .decompressor()
+        .block_boundary_state()
+        .is_some_and(|boundary| boundary.num_bits == 0)
     }
 
     /// Drives the streaming inflater over `input`, appending decompressed
@@ -415,7 +454,10 @@ pub(crate) mod inflate {
     /// because the stream needs input this run does not have. It ends: every
     /// call it continues past consumed some of a finite input or wrote some of
     /// the finite output that input determines, and `max` caps that output
-    /// besides.
+    /// besides. The one exception is a call that ends a final block, which
+    /// the loop continues past whatever it did; it re-arms the decoder, and
+    /// the next call starts a block, so that call consumes input or finds none
+    /// and ends the loop.
     ///
     /// Each call writes into the fixed `scratch` window. Only afterwards is
     /// what it wrote appended to `buf`: once that output has been checked
@@ -456,17 +498,24 @@ pub(crate) mod inflate {
         let progressed = written > 0 || consumed > 0;
 
         match result.status {
-          // Stream finished (a peer sent a final block). Anything still in
-          // the cursor is bytes AFTER the stream end — RFC 7692 §7.2.2
-          // requires the whole payload to be part of the message's stream,
-          // so trailing bytes are malformed, not silently dropped.
-          Ok(MZStatus::StreamEnd) => {
-            if !cursor.is_empty() {
-              return Err(InflateFail::Corrupt);
-            }
-            self.ended = true;
-            return Ok(());
-          }
+          // A block with BFINAL set has ended: its padding is consumed,
+          // nothing is owed (miniz reports the end only once the ring is
+          // drained), and the cursor starts at the byte after it. RFC 7692
+          // §7.2.1: "The next DEFLATE block follows the padded data if any",
+          // and that block may be more of this message or the appended tail.
+          // So the decoder is re-armed to read a block header there, and the
+          // loop goes on. What follows is decoded, never skipped: bytes that
+          // are no valid block fail in the decoder, and bytes that start one
+          // without finishing it fail `run`'s check at the message's end.
+          //
+          // Only the block parser restarts. The window and its position stay,
+          // so a later back-reference reaches the output before the final
+          // block, as RFC 7692 §7.2.2 requires under context takeover; under
+          // `no_context_takeover` the window is emptied per message, as for
+          // any other message. Termination: the re-armed call either consumes
+          // input or, with none left, returns `Err(MZError::Buf)`, which ends
+          // the loop below.
+          Ok(MZStatus::StreamEnd) => self.state.decompressor().init(),
           // The call moved the stream on, so the next one may too: the ring
           // can stop a call with output still owed.
           Ok(_) if progressed => {}
@@ -2927,45 +2976,233 @@ mod tests {
 
     #[test]
     fn final_block_messages_decode_and_recover_across_messages() {
-      // Regression: a peer may end a message with a FINAL
-      // DEFLATE block instead of a sync flush. The message decodes — and
-      // the ENDED inflater must not poison the next message under context
-      // takeover: a final block terminated the stream, so the next message
-      // starts a fresh one.
+      // Regression: a peer may flush a message with a FINAL DEFLATE block
+      // instead of a sync flush (RFC 7692 §7.2.3.4): here a whole raw-DEFLATE
+      // stream, then the empty stored block's octet that lets the receiver
+      // append its tail. The message decodes, and the decoder that final block
+      // stopped must not poison the next message under context takeover.
       let mut conn = deflate_server(default_params());
-      let p1 = miniz_oxide::deflate::compress_to_vec(b"first", 6);
-      let got1 = fold(drain(&mut conn, &frame(Opcode::Text, true, true, &p1)));
+      for word in ["first", "second"] {
+        let mut payload = miniz_oxide::deflate::compress_to_vec(word.as_bytes(), 6);
+        // The stored block's header bits (BFINAL = 0, BTYPE = 00) and padding.
+        payload.push(0x00);
+        let got = fold(drain(&mut conn, &frame(Opcode::Text, true, true, &payload)));
+        assert_eq!(
+          got,
+          [
+            Ev::Start(MessageKind::Text, true),
+            Ev::Text(word.into()),
+            Ev::End
+          ]
+        );
+      }
+    }
+
+    /// RFC 7692 §7.2.3.4's payload, verbatim: "Hello" in one fixed-Huffman
+    /// block with BFINAL set (the first 7 octets), then one octet holding an
+    /// empty stored block's header bits (BFINAL = 0, BTYPE = 00) and 5 padding
+    /// bits. The receiver's `00 00 FF FF` completes that stored block.
+    const RFC_FINAL_BLOCK_HELLO: [u8; 8] = [0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00];
+
+    /// RFC 7692 §7.2.3.2's second "Hello" under context takeover, verbatim:
+    /// the literal `H` and a match of length 4 at distance 5, which reaches
+    /// back into the previous message's output, then a sync flush.
+    const RFC_TAKEOVER_HELLO: [u8; 5] = [0xf2, 0x00, 0x11, 0x00, 0x00];
+
+    /// RFC 7692 §7.2.3.1's "Hello", verbatim, which §7.2.3.2 also gives as the
+    /// second message without context takeover: one fixed-Huffman block with
+    /// BFINAL = 0, then a sync flush.
+    const RFC_SYNC_HELLO: [u8; 7] = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+
+    /// The events of one compressed text message that inflates to "Hello".
+    fn hello_text() -> [Ev; 3] {
+      [
+        Ev::Start(MessageKind::Text, true),
+        Ev::Text("Hello".into()),
+        Ev::End,
+      ]
+    }
+
+    /// Regression: RFC 7692 §7.2.3.4's own example decodes. Its payload is a
+    /// final block and then one more octet, which the decoder has to read as
+    /// the next block's header rather than refuse as bytes after the end of a
+    /// stream (the 1007 this used to get).
+    #[test]
+    fn the_rfc_final_block_example_decodes() {
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(
+        &mut conn,
+        &frame(Opcode::Text, true, true, &RFC_FINAL_BLOCK_HELLO),
+      ));
+      assert_eq!(got, hello_text());
+    }
+
+    /// Under context takeover, the message after a final block is decoded
+    /// with the window that block left. Every second payload is RFC 7692
+    /// §7.2.3.2's takeover "Hello", whose match copies 4 bytes from 5 back,
+    /// out of the message before it: a window emptied at the final block (what
+    /// a fresh raw-DEFLATE stream would start with) decodes it as `H` and four
+    /// zero bytes, with no error. Twice, so the decoder is re-armed after a
+    /// final block more than once.
+    #[test]
+    fn a_final_block_keeps_the_window_under_context_takeover() {
+      let mut conn = deflate_server(default_params());
+      for payload in [
+        &RFC_FINAL_BLOCK_HELLO[..],
+        &RFC_TAKEOVER_HELLO[..],
+        &RFC_FINAL_BLOCK_HELLO[..],
+        &RFC_TAKEOVER_HELLO[..],
+      ] {
+        let got = fold(drain(&mut conn, &frame(Opcode::Text, true, true, payload)));
+        assert_eq!(got, hello_text(), "{payload:02x?}");
+      }
+    }
+
+    /// Without context takeover, a final-block message and the ones after it
+    /// decode too: the window is emptied per message, so the second payload is
+    /// the one RFC 7692 §7.2.3.2 gives for that case, the same bytes as a
+    /// first message.
+    #[test]
+    fn a_final_block_message_without_context_takeover() {
+      use crate::negotiation::{ServerDeflateConfig, accept_deflate_offer};
+      let params = match accept_deflate_offer(
+        [b"permessage-deflate; client_no_context_takeover".as_slice()],
+        &ServerDeflateConfig::new(),
+      ) {
+        Some((params, _)) => params,
+        None => panic!("offer must be accepted"),
+      };
+      assert!(params.client_no_context_takeover());
+
+      let mut conn = deflate_server(params);
+      for payload in [
+        &RFC_FINAL_BLOCK_HELLO[..],
+        &RFC_SYNC_HELLO[..],
+        &RFC_FINAL_BLOCK_HELLO[..],
+      ] {
+        let got = fold(drain(&mut conn, &frame(Opcode::Text, true, true, payload)));
+        assert_eq!(got, hello_text(), "{payload:02x?}");
+      }
+    }
+
+    /// One octet after a final block, every value of it. RFC 7692 §7.2.1 makes
+    /// it the next block's header, and with the receiver's tail after it the
+    /// message ends between blocks only when that block is an empty stored
+    /// one: the octet's BTYPE bits are 00, as the RFC's own `0x00` has them.
+    /// Its BFINAL bit may be either, and its five padding bits are ignored, as
+    /// DEFLATE ignores the bits that pad a stored block's header to the byte.
+    /// Every other value is no block at all, or begins one the tail cannot
+    /// finish, and fails the connection.
+    #[test]
+    fn one_octet_after_a_final_block_is_the_next_block_header() {
+      let final_block = &RFC_FINAL_BLOCK_HELLO[..7];
+      for octet in 0..=u8::MAX {
+        let mut payload = final_block.to_vec();
+        payload.push(octet);
+        let mut conn = deflate_server(default_params());
+        let got = fold(drain(
+          &mut conn,
+          &frame(Opcode::Binary, true, true, &payload),
+        ));
+        if octet & 0b110 == 0 {
+          assert_eq!(
+            got,
+            [
+              Ev::Start(MessageKind::Binary, true),
+              Ev::Bin(b"Hello".to_vec()),
+              Ev::End
+            ],
+            "{octet:#04x}"
+          );
+        } else {
+          assert_eq!(
+            got,
+            [
+              Ev::Start(MessageKind::Binary, true),
+              Ev::Closed(1007, false)
+            ],
+            "{octet:#04x}"
+          );
+        }
+      }
+    }
+
+    /// Bytes after a final block are decoded, never skipped, so garbage there
+    /// still fails the connection, at the point where it stops being DEFLATE.
+    /// Each payload is RFC 7692 §7.2.3.4's final block and something else,
+    /// sent as a non-final frame and then an empty final frame, so the events
+    /// show which of the two runs failed.
+    #[test]
+    fn trailing_bytes_after_a_final_block_fail_where_they_stop_being_deflate() {
+      let final_block = &RFC_FINAL_BLOCK_HELLO[..7];
+      let first_run_fails = [
+        Ev::Start(MessageKind::Binary, true),
+        Ev::Closed(1007, false),
+      ];
+      let message_end_fails = [
+        Ev::Start(MessageKind::Binary, true),
+        Ev::Bin(b"Hello".to_vec()),
+        Ev::Closed(1007, false),
+      ];
+      for (after, expected) in [
+        // BTYPE = 11 is no block at all. The decoder refuses it in the first
+        // run, and that run yields nothing, its "Hello" included.
+        (&[0x07_u8][..], &first_run_fails[..]),
+        // The start of a fixed-Huffman block. The first run decodes it as far
+        // as it goes; the tail ends that block and starts a stored one it
+        // cannot finish, so the message does not end between blocks.
+        (&[0x02][..], &message_end_fails[..]),
+        // Nothing: the payload ends with the final block, without the octet
+        // RFC 7692 §7.2.3.4 calls necessary. The tail is read as a stored
+        // block's header and length, and that block never ends.
+        (&[][..], &message_end_fails[..]),
+      ] {
+        let mut payload = final_block.to_vec();
+        payload.extend_from_slice(after);
+        let mut wire = frame(Opcode::Binary, false, true, &payload);
+        wire.extend(frame(Opcode::Continuation, true, false, &[]));
+        let mut conn = deflate_server(default_params());
+        let got = fold(drain(&mut conn, &wire));
+        assert_eq!(got, expected, "{after:02x?}");
+      }
+
+      // Arbitrary garbage: a whole raw-DEFLATE stream that ends in a final
+      // block, and then three bytes no conforming sender writes.
+      let mut payload = miniz_oxide::deflate::compress_to_vec(b"hello", 6);
+      payload.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+      let mut conn = deflate_server(default_params());
+      let got = fold(drain(&mut conn, &frame(Opcode::Text, true, true, &payload)));
       assert_eq!(
-        got1,
-        [
-          Ev::Start(MessageKind::Text, true),
-          Ev::Text("first".into()),
-          Ev::End
-        ]
-      );
-      let p2 = miniz_oxide::deflate::compress_to_vec(b"second", 6);
-      let got2 = fold(drain(&mut conn, &frame(Opcode::Text, true, true, &p2)));
-      assert_eq!(
-        got2,
-        [
-          Ev::Start(MessageKind::Text, true),
-          Ev::Text("second".into()),
-          Ev::End
-        ]
+        got,
+        [Ev::Start(MessageKind::Text, true), Ev::Closed(1007, false)]
       );
     }
 
+    /// The final-block messages decode the same however they arrive: the
+    /// first payload is split into a first and a final frame at every offset
+    /// (an empty frame at either end included), and the wire of it and a
+    /// takeover message after it is cut at every byte.
     #[test]
-    fn trailing_bytes_after_stream_end_fail_the_connection() {
-      // Regression: bytes AFTER the final block are not part of
-      // any DEFLATE stream — RFC 7692 §7.2.2 makes the whole payload part
-      // of the message's stream, so they are malformed (1007), never
-      // silently dropped.
-      let mut conn = deflate_server(default_params());
-      let mut payload = miniz_oxide::deflate::compress_to_vec(b"hello", 6);
-      payload.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-      let got = fold(drain(&mut conn, &frame(Opcode::Text, true, true, &payload)));
-      assert!(got.contains(&Ev::Closed(1007, false)), "{got:?}");
+    fn split_anywhere_over_final_block_messages() {
+      let mut expected = hello_text().to_vec();
+      expected.extend(hello_text());
+      let payload = RFC_FINAL_BLOCK_HELLO;
+      for at in 0..=payload.len() {
+        let (head, rest) = payload.split_at(at);
+        let mut wire = frame(Opcode::Text, false, true, head);
+        wire.extend(frame(Opcode::Continuation, true, false, rest));
+        wire.extend(frame(Opcode::Text, true, true, &RFC_TAKEOVER_HELLO));
+        for cut in 0..=wire.len() {
+          let mut conn = deflate_server(default_params());
+          let mut got = drain(&mut conn, &wire[..cut]);
+          got.extend(drain(&mut conn, &wire[cut..]));
+          assert_eq!(
+            fold(got),
+            expected,
+            "payload split at {at}, wire cut at {cut}"
+          );
+        }
+      }
     }
 
     #[test]
@@ -3379,17 +3616,19 @@ mod tests {
     }
 
     /// Regression: a message whose final block (BFINAL = 1) crosses the end of
-    /// the inflate ring decodes whole, and is not failed with 1007.
+    /// the inflate ring decodes whole, in the run that carries the block, and
+    /// is not failed with 1007.
     ///
     /// miniz inflates into a 32 KiB ring and returns when it reaches the end.
     /// After `ring_filler`, the block's 19-byte match reaches it 7 bytes in, so
     /// the call that consumes the block's last byte writes 8 bytes and returns
-    /// `Ok` with 12 still owed. Treating that partial window as all the output
-    /// the input determines (`feed` returning once the cursor is empty and a
-    /// call wrote less than `INFLATE_CHUNK`) reds this test: `run` then feeds
-    /// the sync tail, the decoder writes the 12 bytes and ends the stream
-    /// without consuming the tail, and the unconsumed tail fails the
-    /// connection with 1007.
+    /// `Ok` with 12 still owed, and the next call writes them and ends the
+    /// block. The message is that block and then the octet of an empty stored
+    /// block, the shape of RFC 7692 §7.2.3.4, sent as two frames so that the
+    /// first run's input is exactly the block. Treating a partial window as
+    /// all the output the input determines (`feed` returning once the cursor
+    /// is empty and a call wrote less than `INFLATE_CHUNK`) reds this test:
+    /// the first run then yields 8 bytes and the second the other 12.
     ///
     /// The connection does not expose its inner calls, so the premise is
     /// asserted on an independent miniz inflater fed the same input; the
@@ -3430,16 +3669,32 @@ mod tests {
         TINFLStatus::HasMoreOutput,
         "premise: with output still owed"
       );
-
-      let got = drain(&mut conn, &frame(Opcode::Binary, true, true, &block));
+      let second = inflate(&mut reference, &[], &mut window, MZFlush::None);
       assert_eq!(
-        got,
+        (second.status, second.bytes_consumed, second.bytes_written),
+        (Ok(MZStatus::StreamEnd), 0, 12),
+        "premise: the next call, with no input, writes the 12 and ends the final block"
+      );
+
+      let run1 = drain(&mut conn, &frame(Opcode::Binary, false, true, &block));
+      assert_eq!(
+        run1,
         [
           Ev::Start(MessageKind::Binary, true),
-          Ev::Bin(vec![b'A'; 20]),
-          Ev::End
+          Ev::Bin(vec![b'A'; 20])
         ],
-        "the whole message, and no 1007"
+        "the run that carries the block yields all 20 bytes its input determines"
+      );
+      // The empty stored block's header bits (BFINAL = 0, BTYPE = 00) and
+      // padding, which the tail completes.
+      let run2 = drain(
+        &mut conn,
+        &frame(Opcode::Continuation, true, false, &[0x00]),
+      );
+      assert_eq!(
+        run2,
+        [Ev::End],
+        "the stored block ends the message, and no 1007"
       );
     }
 

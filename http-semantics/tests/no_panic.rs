@@ -21,13 +21,13 @@
 //! `negotiation::accept_language`, `negotiation::accept_charset`,
 //! `negotiation::vary`, `negotiation::encoding_acceptability`,
 //! `multipart::Framer`, `range::multipart::ByteRangesReader`,
-//! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent` and
-//! `grammar::comment_end` are each link-checked via `#[no_panic]` shims — the
-//! join-aware RFC 9110 §5.6.1 list walk, whose cursors run over borrowed field
-//! lines the caller supplies, whose member boundaries cross the §5.2 join, and
-//! whose `parameter` production is chosen per field (§5.6.6's or §10.1.4's)
-//! and driven here as an OPAQUE argument so that both arms are proved rather
-//! than one folded away;
+//! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
+//! `grammar::comment_end` and `range::AcceptRanges` are each link-checked via
+//! `#[no_panic]` shims — the join-aware RFC 9110 §5.6.1 list walk, whose
+//! cursors run over borrowed field lines the caller supplies, whose member
+//! boundaries cross the §5.2 join, and whose `parameter` production is chosen
+//! per field (§5.6.6's or §10.1.4's) and driven here as an OPAQUE argument so
+//! that both arms are proved rather than one folded away;
 //! the §12.4.2 `qvalue` reader, whose position-scaled accumulation is this
 //! crate's only checked accumulation; the §12.5.1 weight selection, driven over
 //! the whole walk (the field's lines and the §5.2 join between them, the range
@@ -53,7 +53,8 @@
 //! of its walk and the RFC 822 lexis behind it. And RFC 9110 §9.2's two method
 //! tables, each a comparison of the method token against the methods RFC 9110
 //! defines. And §5.6.5's comment walk, whose nesting is a bounded counter
-//! rather than a recursion.
+//! rather than a recursion. And §14.3's `Accept-Ranges`, its parse and the
+//! second walk of the field's lines that hands its units back.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -237,7 +238,7 @@ use http_semantics::{
     Acceptability, Direction, VaryMember, accept_charset, accept_encoding, accept_language,
     encoding_acceptability, vary,
   },
-  range::{ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
+  range::{AcceptRanges, ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
   retry_after::{RetryAfter, RetryAfterError, parse_retry_after_from},
   validator::{EntityTag, TagList},
 };
@@ -2891,6 +2892,48 @@ fn comment_end_is_panic_free() {
       want,
       "{value:?} at {at}"
     );
+  }
+}
+
+// ── RFC 9110 §14.3's `Accept-Ranges` ──────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `range::AcceptRanges` — the parse over the field's lines and the
+  /// second walk `units` makes of them.
+  ///
+  /// Returns what both walks read, so neither can be dropped as dead: the two
+  /// facts the accessors report, and the length of every unit.
+  fn shim_accept_ranges(lines: &[&[u8]]) -> usize {
+    match AcceptRanges::parse(lines.iter().copied()) {
+      Ok(ranges) => {
+        let mut seen =
+          usize::from(ranges.accepts_bytes()) | (usize::from(ranges.names_none()) << 1);
+        for unit in ranges.units() {
+          seen = seen.wrapping_add(unit.len());
+        }
+        seen
+      }
+      Err(_) => 0,
+    }
+  }
+}
+
+#[test]
+fn accept_ranges_is_panic_free() {
+  for (lines, want) in [
+    // RFC 9110 §14.3's two examples, then a list spread over lines with empty
+    // elements, OWS and a unit neither accessor names.
+    (&[b"bytes".as_slice()][..], 1 + 5),
+    (&[b"none"], 2 + 4),
+    (&[b" Bytes ,, ", b"", b"x,none"], 3 + 5 + 1 + 4),
+    // Refused, and answered as nothing: a parameter, a byte no `tchar` is, and
+    // no unit at all.
+    (&[b"bytes;q=1"], 0),
+    (&[b"bytes", b"n\x00ne"], 0),
+    (&[b", ,"], 0),
+    (&[], 0),
+  ] {
+    assert_eq!(shim_accept_ranges(black_box(lines)), want, "{lines:?}");
   }
 }
 

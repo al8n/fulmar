@@ -27,8 +27,9 @@
 )]
 pub mod proto {
   /// Version-independent HTTP semantics (RFC 9110): field grammar, media types,
-  /// content negotiation, dates, `Retry-After`, validators, conditional/range
-  /// requests, authentication fields, and status codes.
+  /// content negotiation, dates, `Retry-After`, RFC 9110 §9.2's safe and
+  /// idempotent method properties, validators, conditional/range requests,
+  /// authentication fields, and status codes.
   #[cfg(feature = "http-semantics")]
   #[cfg_attr(docsrs, doc(cfg(feature = "http-semantics")))]
   pub use http_semantics;

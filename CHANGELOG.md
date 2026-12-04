@@ -1,5 +1,28 @@
 # UNRELEASED
 
+## `http-semantics` — `method`, RFC 9110 §9.2's safe and idempotent methods
+
+A client whose connection closed with requests still unanswered decides whether
+to send them again by their methods, and RFC 9112 §9.3.1 hands that decision to
+RFC 9110 §9.2.2. The family held no table to decide it with, so every client
+would have carried its own.
+
+### Added
+
+- **`method::is_safe` and `method::is_idempotent`**, on every tier: RFC 9110
+  §9.2.1's and §9.2.2's tables, read from the method token. `GET`, `HEAD`,
+  `OPTIONS` and `TRACE` are safe and idempotent, `PUT` and `DELETE` are
+  idempotent, and `POST` and `CONNECT` are neither.
+  - **Case-sensitive**, as RFC 9110 §9.1 makes a method token, so `get` is
+    neither.
+  - **Every method outside RFC 9110's eight is neither**, whatever IANA's method
+    registry records for it. For a retry that is the conservative answer: RFC
+    9110 §9.2.2 says a client SHOULD NOT retry a non-idempotent method
+    automatically unless it knows the request is idempotent anyway, or that it
+    was never applied. A caller that knows an extension method's registered
+    properties applies them itself.
+- **The `no-panic` link proof** shims both.
+
 ## `websocket-proto` — client embedding seams: an owned pending handshake, every head handed over, role access, an owning `SliceAssembler`
 
 A client that embeds this crate keeps a connection, its handshake in flight and

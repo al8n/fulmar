@@ -1,5 +1,24 @@
 # UNRELEASED
 
+## `formdata-proto` — `Part` and `Event` print no names or data
+
+`Debug` of a part and of an event printed the sender's field name, filename and
+content, which callers log by accident. The same sweep covers `h1-proto`,
+`h3-proto`, `websocket-proto`, `fulmar-compio`, `fulmar-reactor` and
+`http-semantics`, each under its own heading below.
+
+### Changed
+
+- **`Part` and `Event`'s `Debug` print only flags and lengths**: whether the
+  part has a name, a filename and a transfer encoding, whether its content type
+  is absent, parsed or unreadable, and a content run's length. A part's name,
+  filename, content type and encoding, and a content byte, are never printed.
+- **Single extracted values keep their `Debug`.** `DispositionValue`, `Decoded`
+  and `PartContentType` are unchanged, and so is `MediaType` in `http-semantics`
+  and `Message` in `websocket-proto`: a caller asked for that one value.
+  Across the sweep the request method, the auth scheme and the auth parameter
+  names are kept too, because each is a `token` and none is secret.
+
 ## `http-semantics` — `Debug` prints lengths, counts and flags, not credentials or field bytes
 
 `Credential`'s `Debug` printed the `Authorization` token, and the parameter and

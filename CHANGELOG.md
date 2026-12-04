@@ -1,5 +1,19 @@
 # UNRELEASED
 
+## `h1-proto` — `Debug` prints no head, target, reason or peer bytes
+
+### Changed
+
+- **Heads and lines.** `HeadView` and `FieldsIter` print the head's length and
+  counts. `Target` prints its form and the text's length, `RequestLine` the
+  method, the version and the redacted target, and `StatusLine` the version, the
+  code and the reason phrase's length.
+- **Items and outcomes.** `Item`, `ClientTunnelOutcome` and `ServerTunnelRequest`
+  print lengths, and no body, trailer, leftover or head byte.
+- **`Connection` prints `has_digest`, not the head digest.** The digest is an
+  unkeyed hash of the whole head, so it is invertible step by step, and it
+  reached the `Debug` of the three handshake types that print their connection.
+
 ## `h1-proto` — a request-target's parts, and the RFC 9112 §3.3 target URI
 
 A server routes on the path, and RFC 9112 §3.2.2 makes it accept the

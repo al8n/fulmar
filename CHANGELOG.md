@@ -1,5 +1,13 @@
 # UNRELEASED
 
+## `h3-proto` — `Transmit`'s `Debug` prints no frame bytes
+
+### Changed
+
+- **`Transmit` prints its stream kind, its total length, its segment count and
+  `fin`.** It printed the encoded frames, which are HEADERS blocks with literal
+  field values and DATA payloads.
+
 ## `h1-proto` — `Debug` prints no head, target, reason or peer bytes
 
 ### Changed

@@ -83,7 +83,7 @@ use crate::{
     latch_read_closed,
     outbound::{
       Declared, INTERIM_STATES_NO_CLOSE, READ_SIDE_ENDED, announces_octets, continue_needs_content,
-      declared, requires_host,
+      declared, requires_host, te_sender_rules,
     },
   },
   error::{Error, H1Error},
@@ -1107,6 +1107,13 @@ impl Connection<Client, Tunnel> {
   /// rules are unqualified by version at all. An empty value is the field §3.2
   /// asks for when the target authority is undefined; which authority a non-empty
   /// one names is the caller's, since only it holds the target URI.
+  ///
+  /// A `TE` in `headers` keeps RFC 9112 §7.4's two sender MUSTs, exactly as in
+  /// [`open_request`](Connection::open_request): it names no `chunked` coding,
+  /// and it travels with the `TE` connection option — which an offer states in
+  /// the same `Connection` field as its `upgrade` option, as in `Connection:
+  /// Upgrade, TE`. A `TE` that breaks either rule is [`Error::InvalidState`],
+  /// and nothing is written.
   pub fn open_upgrade<H: Headers + ?Sized>(
     &mut self,
     target: &Target<'_>,
@@ -1118,6 +1125,9 @@ impl Connection<Client, Tunnel> {
       return Err(Error::InvalidState(SWITCH_TARGET_FORM));
     }
     let declared = declared(headers)?;
+    // Ahead of the `Host` and `Expect` rules, as in `open_request`, so the three
+    // request paths name the same fault in a section that breaks several.
+    te_sender_rules(&declared)?;
     requires_host(&declared)?;
     no_content(&declared)?;
     continue_needs_content(&declared, false)?;
@@ -1168,6 +1178,12 @@ impl Connection<Client, Tunnel> {
   /// exemption: §3.2's client MUST is stated over "all HTTP/1.1 request
   /// messages", and RFC 9110 §7.2 wants the authority in a field as well as in
   /// the target so an intermediary that rewrites one still forwards the other.
+  ///
+  /// A `TE` in `headers` keeps RFC 9112 §7.4's two sender MUSTs, as on the other
+  /// two request paths: it names no `chunked` coding, and it travels with the
+  /// `TE` connection option. A CONNECT is exempt from neither, since §7.4 states
+  /// the first over a client and RFC 9110 §10.1.4 the second over a sender of
+  /// the field.
   pub fn open_connect<H: Headers + ?Sized>(
     &mut self,
     host_port: &str,
@@ -1179,10 +1195,12 @@ impl Connection<Client, Tunnel> {
       return Err(Error::InvalidState(CONNECT_NEEDS_A_PORT));
     }
     let declared = declared(headers)?;
+    // Where `open_upgrade` and `open_request` apply it, for the same reason.
+    te_sender_rules(&declared)?;
     requires_host(&declared)?;
     no_content(&declared)?;
     continue_needs_content(&declared, false)?;
-    // §7.8's question, asked where `open_upgrade` asks its own — after the three
+    // §7.8's question, asked where `open_upgrade` asks its own — after the four
     // field rules both openers share — so the two sibling paths decide the same
     // thing at the same point. `open_upgrade` REQUIRES the offer here; this one
     // refuses it, because a CONNECT already states §9.3.6's takeover and this

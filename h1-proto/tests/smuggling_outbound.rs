@@ -1743,6 +1743,29 @@ fn a_tunnel_handshake_refuses_what_it_cannot_write() {
       ],
       why::HOST_NOT_AUTHORITY,
     ),
+    // RFC 9112 §7.4's two sender MUSTs on `TE` reach Tunnel mode too: §7.4
+    // states the first over a client and RFC 9110 §10.1.4 the second over a
+    // sender of the field, and an offer is a request either way.
+    (
+      "an offer whose TE names chunked",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"Upgrade, TE"),
+        ("Upgrade", b"websocket"),
+        ("TE", b"chunked"),
+      ],
+      why::TE_FIELD_NAMES_NO_CHUNKED,
+    ),
+    (
+      "an offer whose TE travels without the TE option",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"Upgrade"),
+        ("Upgrade", b"websocket"),
+        ("TE", b"trailers"),
+      ],
+      why::TE_FIELD_NEEDS_TE_OPTION,
+    ),
   ] {
     let mut connection = Connection::<Client, Tunnel>::new();
     let mut out = [SENTINEL; 192];
@@ -1841,6 +1864,22 @@ fn a_tunnel_handshake_refuses_what_it_cannot_write() {
       NONE,
       why::REQUEST_NEEDS_HOST,
     ),
+    // RFC 9112 §7.4's two `TE` rules, which this path shares with the other two
+    // as well: a CONNECT is a request to both of them.
+    (
+      "a CONNECT whose TE names chunked",
+      &[
+        ("Host", b"example.com:443"),
+        ("Connection", b"TE"),
+        ("TE", b"chunked"),
+      ],
+      why::TE_FIELD_NAMES_NO_CHUNKED,
+    ),
+    (
+      "a CONNECT whose TE travels without the TE option",
+      &[("Host", b"example.com:443"), ("TE", b"trailers")],
+      why::TE_FIELD_NEEDS_TE_OPTION,
+    ),
   ] {
     let mut connection = Connection::<Client, Tunnel>::new();
     let mut out = [SENTINEL; 192];
@@ -1879,11 +1918,20 @@ fn every_handshake_request_this_core_writes_is_one_it_classifies() {
     ("Upgrade", b"websocket"),
     ("Content-Length", b"0"),
   ];
+  // The `TE` option shares the `Connection` line that states the `upgrade` one,
+  // and the server still reads that line as both halves of the offer.
+  let with_te: &[(&str, &[u8])] = &[
+    ("Host", b"h"),
+    ("Connection", b"Upgrade, TE"),
+    ("Upgrade", b"websocket"),
+    ("TE", b"trailers"),
+  ];
 
   for (name, fields) in [
     ("an ordinary offer", OFFER),
     ("an offer with an empty Host", empty_host),
     ("an offer stating Content-Length: 0", zero_length),
+    ("an offer carrying TE beside its option", with_te),
   ] {
     let mut client = Connection::<Client, Tunnel>::new();
     let mut out = [SENTINEL; 256];

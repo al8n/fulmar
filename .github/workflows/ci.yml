@@ -764,12 +764,13 @@ jobs:
       # applies a host triple's runner to host builds as well.
       #
       # `--error-exitcode=1` is what turns a report into a failure; without it
-      # valgrind exits with the program's own status. With `--leak-check=full`,
-      # definite and possible leaks count as errors too: that is
-      # `--errors-for-leak-kinds`'s default (`memcheck/docs/mc-manual.xml`).
+      # valgrind exits with the program's own status. With `--leak-check=full`
+      # and `--errors-for-leak-kinds=definite`, a definite leak is an error and a
+      # possible one is reported but is not (`memcheck/docs/mc-manual.xml`).
+      # Why not possible: libtest's own thread handle shows as possibly lost.
       - name: Each gate-set crate's release test binaries under memcheck
         env:
-          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --track-origins=yes
+          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes
         run: |
           set -euo pipefail
           crates="$(cargo run -q -p xtask -- gate-crates)"
@@ -787,10 +788,11 @@ jobs:
       # in a release build. memcheck reports the branch, the `Err_Cond` case of
       # `MC_(pp_Error)` in `memcheck/mc_errors.c`, and with
       # `--track-origins=yes` that the value came from a heap block
-      # (`mc_pp_origin`, same file), valgrind 7f18bee.
+      # (`mc_pp_origin`, same file), valgrind 7f18bee. Its flags are the gate
+      # loop's, character for character, so it proves the command the loop runs.
       - name: The canary-uninit canary under memcheck (MUST FAIL)
         env:
-          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --track-origins=yes
+          MEMCHECK: valgrind --tool=memcheck --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes
         run: |
           set -euo pipefail
           log="$(mktemp)"

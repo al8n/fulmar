@@ -16,7 +16,8 @@ use super::{
     NO_BODY_IN_FLIGHT, NO_SUCCESS_TO_STATE, OFFER_HAS_NO_CONTENT, OVER_SEND, READ_SIDE_ENDED,
     REFUSED_BODY_NEEDS_CLOSE, REFUSED_BODY_TAKES_NO_INTERIM, REFUSED_RESPONSE_ENDS_THE_REQUEST,
     REQUEST_IS_NEVER_CLOSE_DELIMITED, REQUEST_NEEDS_HOST, SENDER_LIST_EMPTY_ELEMENT,
-    TE_FIELD_NAMES_NO_CHUNKED, TE_FIELD_NEEDS_TE_OPTION, TE_NEEDS_HTTP_11, TE_WITHOUT_CHUNKED,
+    TE_FIELD_NAMES_NO_CHUNKED, TE_FIELD_NEEDS_TE_OPTION, TE_NEEDS_HTTP_11, TE_PARAMETER_HAS_NO_BWS,
+    TE_TRAILERS_STANDS_ALONE, TE_WEIGHT_COMES_LAST, TE_WEIGHT_IS_A_QVALUE, TE_WITHOUT_CHUNKED,
     UNCHUNKED_HAS_NO_TRAILERS, UNFRAMED_RESPONSE, UPGRADE_NEEDS_TUNNEL,
   },
   *,
@@ -1433,6 +1434,100 @@ fn a_te_is_written_in_its_own_grammar() {
     c.open_upgrade(&ORIGIN, offer, &mut out),
     Err(Error::InvalidState(FIELD_STATES_ITS_GRAMMAR))
   );
+}
+
+// RFC 9110 §10.1.4 as a SENDER may write it: four rules beyond the production,
+// each refused by its own name, with the `TE` option present so the option is
+// not what any of them fails on. A weight past three decimals, in either case of
+// `q`, or quoted — RFC 9110 §12.4.2: "A sender of qvalue MUST NOT generate more
+// than three digits after the decimal point." `trailers` with a weight or a
+// parameter, neither of which the keyword takes. The BWS RFC 9110 §5.6.3
+// forbids a sender, on either side of a parameter's `=`. And a parameter behind
+// the weight. The twins are what each rule leaves a sender, and go out as given.
+#[test]
+fn a_te_keeps_the_rules_a_sender_owes() {
+  for (value, expected) in [
+    (b"deflate;q=0.1234".as_slice(), TE_WEIGHT_IS_A_QVALUE),
+    (b"deflate;Q=0.1234", TE_WEIGHT_IS_A_QVALUE),
+    (b"deflate;q=\"0.5\"", TE_WEIGHT_IS_A_QVALUE),
+    (b"trailers;q=0.5", TE_TRAILERS_STANDS_ALONE),
+    (b"trailers;x=y", TE_TRAILERS_STANDS_ALONE),
+    (b"example;mode = fast", TE_PARAMETER_HAS_NO_BWS),
+    (b"example;mode= fast", TE_PARAMETER_HAS_NO_BWS),
+    (b"deflate;q=0.5;level=1", TE_WEIGHT_COMES_LAST),
+  ] {
+    let fields: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut c = client_general();
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.open_request("GET", &ORIGIN, fields, BodyPlan::None, &mut out),
+      Err(Error::InvalidState(expected)),
+      "{}",
+      value.escape_ascii()
+    );
+    assert_eq!(
+      out,
+      [0xAAu8; 128],
+      "{}: a refused open wrote",
+      value.escape_ascii()
+    );
+  }
+
+  const HEAD: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\nConnection: TE\r\nTE: ";
+  for value in [
+    b"deflate;Q=0.5".as_slice(),
+    b"deflate;level=1;q=0.5",
+    b"example;mode=fast",
+    b"gzip;p=\"a b\"",
+    b"trailers, deflate;q=0.001",
+  ] {
+    let fields: &[(&str, &[u8])] = &[("Host", b"h"), ("Connection", b"TE"), ("TE", value)];
+    let mut c = client_general();
+    let mut out = [0u8; 128];
+    let n = c
+      .open_request("GET", &ORIGIN, fields, BodyPlan::None, &mut out)
+      .unwrap_or_else(|e| panic!("{}: {e:?}", value.escape_ascii()));
+    let (head, rest) = out[..n].split_at(HEAD.len());
+    assert_eq!(head, HEAD);
+    assert_eq!(
+      rest.strip_suffix(b"\r\n\r\n"),
+      Some(value),
+      "{}",
+      value.escape_ascii()
+    );
+  }
+
+  // One walk serves every path, so the rules hold on the others too: a Tunnel
+  // offer and a CONNECT, and a response, whose `TE` means nothing and is held to
+  // its grammar all the same, as every field that walk reads is.
+  let mut out = [0xAAu8; 160];
+  let offer: &[(&str, &[u8])] = &[
+    ("Host", b"h"),
+    ("Connection", b"Upgrade, TE"),
+    ("Upgrade", b"websocket"),
+    ("TE", b"deflate;q=0.1234"),
+  ];
+  assert_eq!(
+    Connection::<Client, Tunnel>::new().open_upgrade(&ORIGIN, offer, &mut out),
+    Err(Error::InvalidState(TE_WEIGHT_IS_A_QVALUE))
+  );
+  let connect: &[(&str, &[u8])] = &[
+    ("Host", b"example.com:443"),
+    ("Connection", b"TE"),
+    ("TE", b"trailers;q=1"),
+  ];
+  assert_eq!(
+    Connection::<Client, Tunnel>::new().open_connect("example.com:443", connect, &mut out),
+    Err(Error::InvalidState(TE_TRAILERS_STANDS_ALONE))
+  );
+  let mut c = Connection::<Server, General>::new();
+  feed_request(&mut c, BODILESS);
+  let response: &[(&str, &[u8])] = &[("Content-Length", b"0"), ("TE", b"example;mode = fast")];
+  assert_eq!(
+    c.send_response(200, b"OK", response, BodyPlan::None, &mut out),
+    Err(Error::InvalidState(TE_PARAMETER_HAS_NO_BWS))
+  );
+  assert_eq!(out, [0xAAu8; 160], "a refused head wrote");
 }
 
 // RFC 9112 §9.6 on this crate's fourth corner: the General client ORIGINATING
@@ -5508,12 +5603,14 @@ fn server_chunked_response_with_trailers() {
 // routing, authentication, request modifiers, response controls, or content
 // format" among them.
 //
-// The four this core can decide on its own are refused here: a framing field in
+// The names this core can decide on its own are refused here — the fields it
+// interprets itself, and the one that announces the section. A framing field in
 // a trailer section would state a SECOND delimitation of a message already framed
 // by the chunked coding (§11.2, self-inflicted), `Host` is routing evaluated
-// before the content by definition, and `Trailer` announces the section so it
-// cannot be one. The list is deliberately narrow — everything else is the
-// caller's, with its syntax checked and nothing more.
+// before the content by definition, a `TE` would be written past the rules every
+// head's `TE` is held to, and `Trailer` announces the section so it cannot be
+// one. The list is deliberately narrow — everything else is the caller's, with
+// its syntax checked and nothing more.
 #[test]
 fn trailers_refuse_the_fields_that_frame_or_route() {
   /// A server with a chunked response under way and its body written.
@@ -5554,6 +5651,10 @@ fn trailers_refuse_the_fields_that_frame_or_route() {
     // §10.1.1 with §6.5.1's own list: a request modifier exists to be evaluated
     // BEFORE the content, so one delivered after it is a contradiction.
     &[("Expect", b"100-continue")],
+    // §10.1.4: a well-formed `TE` and a malformed one alike, since the refusal
+    // is about the NAME — no rule a head's `TE` is held to reaches a trailer.
+    &[("TE", b"trailers")],
+    &[("te", b"gzip;")],
     // One banned name among benign ones still refuses the section.
     &[("X-Sum", b"ok"), ("Content-Length", b"0")],
     &[("X-Sum", b"ok"), ("Connection", b"close")],
@@ -5581,20 +5682,6 @@ fn trailers_refuse_the_fields_that_frame_or_route() {
     assert_eq!(&out[..n], b"0\r\n\r\n", "{banned:?}");
   }
 
-  // `TE` is deliberately NOT in the set, and the boundary is asserted rather than
-  // assumed: RFC 9110 §10.1.4's field is hop-by-hop, but this core never
-  // generates it and takes no framing or routing decision from it — every
-  // request path reads one only to refuse a head RFC 9112 §7.4 forbids — so it
-  // has no decision a trailer `TE` could contradict. It falls to §6.5.1's
-  // delegated remainder like any other name the registry governs.
-  let (mut c, _) = sending();
-  let mut out = [0u8; 128];
-  let te: &[(&str, &[u8])] = &[("TE", b"trailers")];
-  let n = c
-    .finish_body(Some(te), &mut out)
-    .expect("a field this core never reads is the caller's to state");
-  assert_eq!(out.get(..n), Some(b"0\r\nTE: trailers\r\n\r\n".as_slice()));
-
   // A benign trailer is written exactly as before: the set is a refusal over the
   // names this core itself interprets, not a whitelist.
   let (mut c, _) = sending();
@@ -5607,6 +5694,39 @@ fn trailers_refuse_the_fields_that_frame_or_route() {
     out.get(..n),
     Some(b"0\r\nX-Sum: ok\r\nX-Trace: 1\r\n\r\n".as_slice())
   );
+}
+
+// The same refusal on a REQUEST's trailer section, the one place RFC 9110
+// §10.1.4's `TE` means anything. A request head's `TE` is held to what a sender
+// may write and to RFC 9112 §7.4's two MUSTs; a trailer `TE` would be written
+// past all of them. So `TE: gzip;`, which no head of this core's carries, does
+// not reach the wire this way either — nor does a well-formed one, which would
+// travel with no `TE` connection option beside it.
+#[test]
+fn a_request_trailer_section_states_no_te() {
+  for trailer in [
+    &[("TE", b"gzip;".as_slice())] as &[(&str, &[u8])],
+    &[("TE", b"trailers")],
+    &[("X-Sum", b"ok"), ("Te", b"deflate")],
+  ] {
+    let mut c = client_general();
+    let mut out = [0u8; 128];
+    let head: &[(&str, &[u8])] = &[("Host", b"h"), ("Transfer-Encoding", b"chunked")];
+    c.open_request("POST", &ORIGIN, head, BodyPlan::Chunked, &mut out)
+      .expect("a chunked request opens");
+    let mut out = [0xAAu8; 128];
+    assert_eq!(
+      c.finish_body(Some(trailer), &mut out),
+      Err(Error::InvalidState(FORBIDDEN_TRAILER)),
+      "{trailer:?}"
+    );
+    assert_eq!(out, [0xAAu8; 128], "{trailer:?}: a refused section wrote");
+    // The body is still open, so a corrected section still ends the request.
+    let n = c
+      .finish_body(NO_TRAILERS, &mut out)
+      .unwrap_or_else(|e| panic!("{trailer:?}: the body could not be ended: {e:?}"));
+    assert_eq!(&out[..n], b"0\r\n\r\n", "{trailer:?}");
+  }
 }
 
 // RFC 9112 §6.3 item 8 with §9.3: a response carrying NO framing field is

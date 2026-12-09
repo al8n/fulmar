@@ -734,27 +734,14 @@ fn codings(v: &HeadView<'_>) -> Codings {
 /// by a caller's `Headers` supplier and has no iterator to offer. Both feed this,
 /// so the element rules — and the order the verdicts are decided in — exist once.
 ///
-/// # `TE`'s list too, on the send side
+/// # Not `TE`'s reader
 ///
-/// RFC 9110 §10.1.4 builds `TE` out of the same production:
-///
-/// ```text
-/// TE                 = #t-codings
-/// t-codings          = "trailers" / ( transfer-coding [ weight ] )
-/// transfer-coding    = token *( OWS ";" OWS transfer-parameter )
-/// transfer-parameter = token BWS "=" BWS ( token / quoted-string )
-/// weight = OWS ";" OWS "q=" qvalue
-/// ```
-///
-/// Both additions lie inside `transfer-coding`'s own language: `trailers` is a
-/// `token`, and a `q=` whose `qvalue` is digits and a dot is a
-/// `transfer-parameter` with a `token` for its value. So a `TE` member is
-/// exactly a `transfer-coding`, and this walk delimits and validates `TE`'s list
-/// as it does `Transfer-Encoding`'s — a comma inside a quoted parameter value
-/// is data in both, and §5.2's join cuts neither. The send side asks it
-/// [`names_chunked`](Self::names_chunked) and
-/// [`stray_comma`](Self::stray_comma) for RFC 9112 §7.4's sake; the verdicts
-/// about framing are `Transfer-Encoding`'s alone.
+/// RFC 9110 §10.1.4 builds `TE`'s members out of the same `transfer-coding`,
+/// but this is a RECIPIENT's reading of it: the `BWS` around an `=` is read and
+/// dropped, and a `q` is a parameter like any other. A sender's `TE` is held to
+/// more than that — `trailers` bare, no `BWS`, a weight that is a `qvalue` and
+/// comes last — so the send side's reading of that field is
+/// `http_semantics::te::SenderTe`, and nothing here is asked about it.
 #[derive(Debug)]
 pub(crate) struct CodingList {
   /// How many `chunked` codings the list names.
@@ -839,41 +826,7 @@ impl CodingList {
     self.present && self.parsed() && (self.saw_empty || self.expecting)
   }
 
-  /// SENDER side: the combined value holds an empty element — a comma, or the
-  /// one RFC 9110 §5.2's join puts between two field lines, with no element on
-  /// one side of it.
-  ///
-  /// Where this parts from [`empty_element`](Self::empty_element) is a value
-  /// that holds no comma and names nothing: that one counts it as an empty
-  /// element and this does not. RFC 9110 §5.6.1.1 writes a sender's `#` list as
-  /// `#element => [ 1#element ]`, so the empty value is the bracket's empty
-  /// alternative rather than an element, and RFC 9112 §7.4 prints `TE:` among
-  /// its examples of TE use. The `TE` list is asked this one; an empty `TE` is a
-  /// value a sender may write, and `TE: ,gzip` is not.
-  ///
-  /// `parsed` first, for the reason `empty_element` gives.
-  pub(crate) const fn stray_comma(&self) -> bool {
-    // After a value that named something, an element is expected only behind a
-    // comma or a join that nothing followed. Before one, a comma at the start
-    // already set `saw_empty`, so what is left there is the empty value.
-    self.present && self.parsed() && (self.saw_empty || (self.expecting && self.any))
-  }
-
-  /// Whether the list names RFC 9112 §7.1's `chunked` as a CODING — the token a
-  /// member opens with, compared without regard to case — in a value that
-  /// parsed.
-  ///
-  /// The send side asks it of a `TE` list, for RFC 9112 §7.4's first sender
-  /// MUST. A `chunked` inside a parameter value opens no member and is not
-  /// counted, so `gzip;p=chunked` and `gzip;p="a, chunked"` name `gzip` alone.
-  /// A value that did not parse answers `false`: nothing may be concluded from
-  /// it, and the send side refuses it on its grammar before this is asked.
-  pub(crate) const fn names_chunked(&self) -> bool {
-    self.parsed() && self.chunked > 0
-  }
-
-  /// Folds one `Transfer-Encoding` field line's value into the list — or, on the
-  /// send side, one `TE` line's.
+  /// Folds one `Transfer-Encoding` field line's value into the list.
   ///
   /// Splitting on commas ahead of parameters is safe for what this accepts: a
   /// parameter is only legal on a coding this core rejects anyway, so a comma

@@ -95,6 +95,16 @@ mod why {
   /// within the Connection header field (Section 7.6.1) to inform
   /// intermediaries not to forward this field."
   pub const TE_FIELD_NEEDS_TE_OPTION: &str = "a TE field is sent with Connection: TE";
+  /// RFC 9110 §10.1.4: `trailers` is the one member that is no transfer coding,
+  /// so it carries neither a weight nor a parameter.
+  pub const TE_TRAILERS_STANDS_ALONE: &str = "a TE trailers member takes no parameter or weight";
+  /// RFC 9110 §5.6.3: "A sender MUST NOT generate BWS in messages."
+  pub const TE_PARAMETER_HAS_NO_BWS: &str = "a TE parameter has no whitespace around its =";
+  /// RFC 9110 §12.4.2: "A sender of qvalue MUST NOT generate more than three
+  /// digits after the decimal point."
+  pub const TE_WEIGHT_IS_A_QVALUE: &str = "a TE weight is a qvalue of at most three decimals";
+  /// RFC 9110 §10.1.4's `transfer-coding [ weight ]`: the weight is last.
+  pub const TE_WEIGHT_COMES_LAST: &str = "a TE weight follows every parameter of its coding";
   /// RFC 9112 §6.3 item 4: a `Transfer-Encoding` announcing a body the plan does
   /// not write.
   pub const TE_WITHOUT_CHUNKED: &str = "Transfer-Encoding announces a body the plan does not send";
@@ -1119,6 +1129,68 @@ fn every_interpreted_field_is_written_in_its_own_grammar() {
       BodyPlan::None,
       why::SENDER_LIST_EMPTY_ELEMENT,
     ),
+    // `TE` as a SENDER may write it, which is more than its production: four
+    // rules RFC 9110 adds, each refused by name.
+    (
+      "a TE weight with four decimals",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"deflate;Q=0.1234"),
+      ],
+      BodyPlan::None,
+      why::TE_WEIGHT_IS_A_QVALUE,
+    ),
+    (
+      "a TE trailers member with a weight",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"trailers;q=0.5"),
+      ],
+      BodyPlan::None,
+      why::TE_TRAILERS_STANDS_ALONE,
+    ),
+    (
+      "a TE trailers member with a parameter",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"trailers;x=y"),
+      ],
+      BodyPlan::None,
+      why::TE_TRAILERS_STANDS_ALONE,
+    ),
+    (
+      "a TE parameter with whitespace around its =",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"example;mode = fast"),
+      ],
+      BodyPlan::None,
+      why::TE_PARAMETER_HAS_NO_BWS,
+    ),
+    (
+      "a TE parameter with whitespace behind its =",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"example;mode= fast"),
+      ],
+      BodyPlan::None,
+      why::TE_PARAMETER_HAS_NO_BWS,
+    ),
+    (
+      "a TE parameter behind the weight",
+      &[
+        ("Host", b"h"),
+        ("Connection", b"TE"),
+        ("TE", b"deflate;q=0.5;level=1"),
+      ],
+      BodyPlan::None,
+      why::TE_WEIGHT_COMES_LAST,
+    ),
     (
       // The same value split across §5.2's join, which is the same value.
       "a trailing empty element contributed by a second field line",
@@ -1629,6 +1701,9 @@ fn trailers_belong_to_a_chunked_body_and_exclude_the_framing_fields() {
       &[("Transfer-Encoding", b"chunked")],
     ),
     ("Host in a trailer section", &[("Host", b"elsewhere")]),
+    // RFC 9110 §10.1.4's `TE`, which every head this core writes is held to and
+    // a trailer section would carry past those rules.
+    ("TE in a trailer section", &[("TE", b"trailers")]),
     ("Trailer in a trailer section", &[("Trailer", b"X-Sum")]),
     (
       "a banned name among benign ones",

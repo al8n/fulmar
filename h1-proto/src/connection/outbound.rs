@@ -61,7 +61,7 @@
 //! | `head::scan`'s `MAX_HEAD_BYTES` / `MAX_HEADERS` | DELIBERATELY DELEGATED — those bound work a PEER can ask of us; an outbound head is bounded by the caller's own buffer, and refusing to write one a peer would accept would be a rule no RFC has (`head::encode`'s "NO SIZE CAP") |
 //! | Which authority the `Host` names | DELIBERATELY DELEGATED — only the caller holds the target URI ([`REQUEST_NEEDS_HOST`]) |
 //! | RFC 9110 §7.8 "A sender of Upgrade MUST also send an `Upgrade` connection option in the Connection header field" | SPLIT, and stated as a RULE rather than as a list, so a path added later is classified by construction instead of by someone remembering this row. **ENFORCED** where writing the field ARMS a switch on this connection; **REFUSED** where a switch could not be answered at all; **DELIBERATELY DELEGATED** at EVERY OTHER head-encoding send path, where the field arms nothing — no 101 arrives because of it and no state machine here moves — and where §7.8 gives a server its own reasons to state it (a 426 "MUST send an Upgrade header field to indicate the acceptable protocols"; any other response "MAY send an Upgrade header field … to advertise" support). Membership today: ARMING is `open_request`'s offer branch ([`OFFER_NEEDS_BOTH_HALVES`]), Tunnel's `open_upgrade`, and Tunnel's `accept` on its 101 branch; REFUSING is `open_connect` (`tunnel::CONNECT_INDICATES_NO_PROTOCOL`); DELEGATED is the remaining six — General's `send_interim`, `send_response` and `send_error_response`, and Tunnel's own `send_interim`, `accept` on its CONNECT-2xx branch, and `reject`. Tunnel has its OWN `send_interim`, distinct from General's same-named one, so counting these paths by name alone undercounts them |
-//! | RFC 9112 §7.4 and RFC 9110 §10.1.4 — a `TE` names no `chunked`, and travels with the `TE` connection option | ENFORCED on all three request paths — `open_request`, and Tunnel's `open_upgrade` and `open_connect` — by the one routine [`te_sender_rules`], over the `declared` walk, by name ([`TE_FIELD_NAMES_NO_CHUNKED`], [`TE_FIELD_NEEDS_TE_OPTION`]), in that order, and ahead of the `Host` and `Expect` rules on each path: §7.4 states the first rule over a client and §10.1.4 the second over a sender of the field, so neither exempts a handshake. The field's own grammar and §5.6.1.1's empty elements are refused on every path, as for every field that walk reads |
+//! | RFC 9112 §7.4 and RFC 9110 §10.1.4 — a `TE` names no `chunked`, and travels with the `TE` connection option | ENFORCED on all three request paths — `open_request`, and Tunnel's `open_upgrade` and `open_connect` — by the one routine [`te_sender_rules`], over the `declared` walk, by name ([`TE_FIELD_NAMES_NO_CHUNKED`], [`TE_FIELD_NEEDS_TE_OPTION`]), in that order, and ahead of the `Host` and `Expect` rules on each path: §7.4 states the first rule over a client and §10.1.4 the second over a sender of the field, so neither exempts a handshake. The value itself is read as RFC 9110 lets a SENDER write it ([`SenderTe`]) and refused on every path, as every field that walk reads is held to its own grammar: §5.6.1.1's empty elements, a value that is no `#t-codings`, and by name the four rules a sender owes beyond that production — `trailers` bare ([`TE_TRAILERS_STANDS_ALONE`]), no `BWS` around a parameter's `=` ([`TE_PARAMETER_HAS_NO_BWS`]), and a weight that is a `qvalue` ([`TE_WEIGHT_IS_A_QVALUE`]) behind every parameter of its coding ([`TE_WEIGHT_COMES_LAST`]). A trailer section states no `TE` at all, which `body::encode`'s forbidden set refuses |
 //!
 //! What is left after that table is which fields a message ought to carry, and
 //! that is not this module's: `crate::head::encode` checks the grammar of each
@@ -89,6 +89,7 @@ use crate::{
   },
   validate::{CodingList, Codings, host_value_is_valid, parse_content_length, target_method_fault},
 };
+use http_semantics::te::{SenderTe, TeError};
 
 /// What the caller intends to send for a message body.
 ///
@@ -471,10 +472,9 @@ pub(super) const CONTINUE_NEEDS_CONTENT: &str = "100-continue states a request w
 /// A coding NAME: the token a member of the list opens with, compared without
 /// regard to case like every coding name RFC 9112 §7 defines. A `chunked`
 /// standing inside a parameter value is no member's name, and `gzip;p=chunked`
-/// names `gzip` alone. The members are found by the walk that delimits
-/// `Transfer-Encoding`'s, which is `TE`'s own — see `validate::CodingList` for
-/// why — so a comma inside a quoted parameter value cannot open one, and RFC
-/// 9110 §5.2's join cannot cut one in two.
+/// names `gzip` alone. The members are found by [`SenderTe`], the send side's
+/// reading of the field, so a comma inside a quoted parameter value cannot open
+/// one, and RFC 9110 §5.2's join cannot cut one in two.
 ///
 /// `pub(super)` so the sibling test module can pin WHICH refusal a request earns
 /// rather than merely that one happened.
@@ -494,6 +494,49 @@ pub(super) const TE_FIELD_NAMES_NO_CHUNKED: &str =
 ///
 /// `pub(super)` for the same reason.
 pub(super) const TE_FIELD_NEEDS_TE_OPTION: &str = "a TE field is sent with Connection: TE";
+
+/// RFC 9110 §10.1.4: "The TE field value is a list of members, with each member
+/// (aside from `trailers`) consisting of a transfer coding name token with an
+/// optional weight indicating the client's relative preference for that
+/// transfer coding (Section 12.4.2) and optional parameters for that transfer
+/// coding."
+///
+/// So `trailers` is the one member that is no transfer coding, and it takes
+/// neither a weight nor a parameter: `trailers;q=0.5` and `trailers;level=1` are
+/// refused. Spelled out because the production alone would derive `trailers`
+/// as a `transfer-coding` like any other token. Refused on every path, as every
+/// rule of a field's own grammar is — see [`te_refusal`].
+///
+/// `pub(super)` for the same reason.
+pub(super) const TE_TRAILERS_STANDS_ALONE: &str =
+  "a TE trailers member takes no parameter or weight";
+
+/// RFC 9110 §5.6.3: "A sender MUST NOT generate BWS in messages." §10.1.4
+/// writes `BWS` on both sides of a `transfer-parameter`'s `=`, so a sender
+/// writes whitespace on neither: `mode = fast`, `mode= fast` and `mode =fast`
+/// are refused, though a recipient takes each of them for `mode=fast`.
+///
+/// `pub(super)` for the same reason.
+pub(super) const TE_PARAMETER_HAS_NO_BWS: &str = "a TE parameter has no whitespace around its =";
+
+/// RFC 9110 §12.4.2: "A sender of qvalue MUST NOT generate more than three
+/// digits after the decimal point." The weight's own production is the rest of
+/// the rule: a `q` — §12.4.2 names it without regard to case, so `Q=` is the
+/// same weight — whose value is a `qvalue` from 0 through 1 and never a
+/// quoted-string. So `q=0.1234`, `q=1.5` and `q="0.5"` are refused, and
+/// `Q=0.5` is written.
+///
+/// `pub(super)` for the same reason.
+pub(super) const TE_WEIGHT_IS_A_QVALUE: &str = "a TE weight is a qvalue of at most three decimals";
+
+/// RFC 9110 §10.1.4 writes the member as `transfer-coding [ weight ]`, so the
+/// weight follows every parameter of its coding: `deflate;level=1;q=0.5` is
+/// written, and `deflate;q=0.5;level=1` is refused. In the second, one
+/// recipient takes the `q` for the weight and another, holding to the
+/// production, for an ordinary `transfer-parameter`.
+///
+/// `pub(super)` for the same reason.
+pub(super) const TE_WEIGHT_COMES_LAST: &str = "a TE weight follows every parameter of its coding";
 
 /// RFC 9110 §8.6: `Content-Length = 1*DIGIT`. One field line, one decimal value,
 /// and nothing else.
@@ -745,15 +788,19 @@ impl Connection<Client, General> {
   /// stays the caller's is which authority the value NAMES, since only it holds
   /// the target URI.
   ///
-  /// A `TE` in `headers` must name no `chunked` coding, and must travel with the
-  /// `TE` connection option in `Connection` — RFC 9112 §7.4's two sender MUSTs,
-  /// the second RFC 9110 §10.1.4's as well — or the call is
-  /// [`Error::InvalidState`] and writes nothing. An empty `TE` is a `TE` too,
-  /// and owes the option.
-  ///
   /// Those are the receive side's own rules, asked with the receive side's own
   /// predicates: what this core reads, this core writes, and the module doc
   /// tabulates every `validate_request` rule against where it lands here.
+  ///
+  /// A `TE` in `headers` is held to rules with no receive-side twin, since the
+  /// receive side never reads the field. It must name no `chunked` coding, and
+  /// must travel with the `TE` connection option in `Connection` — RFC 9112
+  /// §7.4's two sender MUSTs, the second RFC 9110 §10.1.4's as well — or the
+  /// call is [`Error::InvalidState`] and writes nothing. An empty `TE` is a `TE`
+  /// too, and owes the option. Its value must also be one RFC 9110 lets a
+  /// SENDER write: `trailers` with nothing behind it, no whitespace around a
+  /// parameter's `=`, and a weight that is a `qvalue` of at most three decimals
+  /// behind every parameter of its coding.
   ///
   /// The head is then validated element by element (`crate::head::encode`): the
   /// method as a §9.1 token, the target against its own form's grammar, every
@@ -1504,18 +1551,19 @@ impl<Ro: Role> Connection<Ro, General> {
   /// went out, and the close behind it is the end. Trailers are refused on both
   /// — §7.1.2 gives the trailer section to the chunked coding alone.
   ///
-  /// FOUR field names are refused in `trailers` whatever the message is:
-  /// `Content-Length`, `Transfer-Encoding`, `Host` and `Trailer`
-  /// (ASCII-case-insensitively). RFC 9110 §6.5.1 makes generating a trailer
-  /// field a sender MUST NOT "unless the sender knows the corresponding header
-  /// field name's definition permits the field to be sent in trailers", naming
-  /// framing and routing fields as the ones whose evaluation must precede the
-  /// content — and a framing field in a trailer section would state a second,
-  /// contradictory delimitation of a message this core has already framed by the
-  /// chunked coding. The list is deliberately NARROW: which other definitions
-  /// permit a trailer is a registry question for the layer that knows what the
-  /// message is, so every other name is passed through with its syntax checked
-  /// and nothing more.
+  /// EIGHT field names are refused in `trailers` whatever the message is:
+  /// `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `Upgrade`,
+  /// `Expect`, `TE` and `Trailer` (ASCII-case-insensitively) — the fields this
+  /// core interprets itself, and the one that announces the section. RFC 9110
+  /// §6.5.1 makes generating a trailer field a sender MUST NOT "unless the
+  /// sender knows the corresponding header field name's definition permits the
+  /// field to be sent in trailers", naming framing and routing fields among the
+  /// ones whose evaluation must precede the content — and a framing field in a
+  /// trailer section would state a second, contradictory delimitation of a
+  /// message this core has already framed by the chunked coding. The list is
+  /// deliberately NARROW: which other definitions permit a trailer is a registry
+  /// question for the layer that knows what the message is, so every other name
+  /// is passed through with its syntax checked and nothing more.
   ///
   /// This is the send side's completion point, and the other half of RFC 9112
   /// §9.3.2's re-arm gate: with the inbound side of the exchange through as
@@ -1654,14 +1702,17 @@ pub(super) struct Declared {
   /// The section carries a `TE` field line (RFC 9110 §10.1.4), the empty one
   /// included.
   te_field: bool,
-  /// Those lines' COMBINED value, folded by the walk that folds
-  /// `Transfer-Encoding`'s — see [`CodingList`] for why that walk is `TE`'s
-  /// own.
+  /// Those lines' COMBINED value, read by [`SenderTe`] as RFC 9110 §10.1.4 lets
+  /// a sender write it. Not by the [`CodingList`] walk `Transfer-Encoding` is
+  /// folded with: that is a recipient's reading of `transfer-coding`, and it
+  /// admits the `BWS` around an `=`, a parameter on `trailers` and a weight of
+  /// any length that no sender may write.
   ///
-  /// Held to its grammar and to §5.6.1.1's empty elements on every path, as
-  /// every field this reduction reads is. RFC 9112 §7.4's two sender MUSTs are
-  /// [`te_sender_rules`]'s to apply, on every path that writes a request.
-  te: CodingList,
+  /// Held to that reading and to §5.6.1.1's empty elements on every path, as
+  /// every field this reduction reads is held to its grammar. RFC 9112 §7.4's
+  /// two sender MUSTs are [`te_sender_rules`]'s to apply, on every path that
+  /// writes a request.
+  te: SenderTe,
   /// RFC 9110 §10.1.1's `Expect`, accumulated across the section's field lines
   /// rather than checked one line at a time.
   ///
@@ -1779,7 +1830,7 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
     upgrade_field: false,
     connection_te: false,
     te_field: false,
-    te: CodingList::new(),
+    te: SenderTe::new(),
     expect: Expectations::new(),
     grammar_fault: false,
     digest: FieldDigest::new(),
@@ -1851,7 +1902,8 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
   // grammar there: an element boundary is a fact about §5.2's combined value,
   // and a line that merely continues an open string has none. For `TE` the
   // question is `stray_comma` rather than `empty_element`, because its empty
-  // VALUE is one RFC 9112 §7.4 prints, which `stray_comma`'s own doc argues.
+  // VALUE is one RFC 9112 §7.4 prints, which `SenderTe::stray_comma`'s own doc
+  // argues.
   declared.list_fault |= declared.codings.empty_element()
     || declared.expect.empty_element()
     || declared.te.stray_comma();
@@ -1871,12 +1923,14 @@ pub(super) fn declared<H: Headers + ?Sized>(headers: &H) -> Result<Declared, Err
   // status) would otherwise carry an unparseable one onto the wire, where the
   // recipient takes §6.3 item 4 ¶2's close-delimitation and the connection's
   // framing stops being something both ends agree on.
-  if declared.grammar_fault
-    || !declared.codings.parsed()
-    || !declared.te.parsed()
-    || declared.expect.grammar_fault()
-  {
+  if declared.grammar_fault || !declared.codings.parsed() || declared.expect.grammar_fault() {
     return Err(Error::InvalidState(FIELD_STATES_ITS_GRAMMAR));
+  }
+  // `TE` held to what a SENDER may write, refused here on every path for the
+  // reason above. A value that is no `#t-codings` at all shares that refusal;
+  // the rules RFC 9110 adds for a sender each have a name of their own.
+  if let Some(fault) = declared.te.fault() {
+    return Err(Error::InvalidState(te_refusal(fault)));
   }
   // Either fault is a message this core will not put on the wire, so it is
   // refused HERE — the one reduction every outbound path goes through — rather
@@ -1932,6 +1986,24 @@ pub(super) fn te_sender_rules(declared: &Declared) -> Result<(), Error> {
     return Err(Error::InvalidState(TE_FIELD_NEEDS_TE_OPTION));
   }
   Ok(())
+}
+
+/// The refusal a `TE` value earns, named for the rule it breaks.
+///
+/// A value that is no `#t-codings` at all shares [`FIELD_STATES_ITS_GRAMMAR`]
+/// with every other field the `declared` walk interprets. The four rules RFC
+/// 9110 holds a sender to beyond that production each have a name of their
+/// own. [`TeError`] is `#[non_exhaustive]`, so a fault a later `http-semantics`
+/// adds lands on the shared name: still a refusal, since a value this core
+/// cannot show a sender may write is one it does not write.
+const fn te_refusal(fault: TeError) -> &'static str {
+  match fault {
+    TeError::BadWhitespace => TE_PARAMETER_HAS_NO_BWS,
+    TeError::TrailersNotBare => TE_TRAILERS_STANDS_ALONE,
+    TeError::NotAQvalue => TE_WEIGHT_IS_A_QVALUE,
+    TeError::WeightNotLast => TE_WEIGHT_COMES_LAST,
+    _ => FIELD_STATES_ITS_GRAMMAR,
+  }
 }
 
 /// ALL THREE of RFC 9112 §3.2's `Host` MUSTs, applied to a section already

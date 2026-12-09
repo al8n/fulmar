@@ -159,3 +159,81 @@ async fn default_connector_against_an_unknown_certificate() {
   );
   server.await.unwrap();
 }
+
+/// aws-lc-rs offering one key-exchange group, X25519MLKEM768, which ring does
+/// not implement.
+#[cfg(feature = "tls-aws-lc-rs")]
+fn mlkem_only() -> CryptoProvider {
+  let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+  provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+  provider
+}
+
+/// One TLS handshake served over `provider` on a thread, with blocking rustls:
+/// the port it listens on, and the handshake's outcome. The same server as in
+/// `process_default_provider.rs`, blocking for the same reason: `complete_io`
+/// puts a refusal's fatal alert on the wire before it returns.
+#[cfg(feature = "tls-aws-lc-rs")]
+fn serve_one_handshake(
+  provider: CryptoProvider,
+) -> (
+  u16,
+  std::thread::JoinHandle<std::io::Result<(usize, usize)>>,
+) {
+  let (cert_der, key_der) = self_signed();
+  let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let handshake = std::thread::spawn(move || {
+    let (mut tcp, _peer) = listener.accept()?;
+    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let mut tls = rustls::ServerConnection::new(Arc::new(config)).map_err(std::io::Error::other)?;
+    tls.complete_io(&mut tcp)
+  });
+  (port, handshake)
+}
+
+// The control for `process_default_provider.rs`: the same X25519MLKEM768-only
+// server, against the default connector with no process default installed.
+// That connector runs aws-lc-rs, which offers X25519MLKEM768, so the handshake
+// gets past key exchange to certificate verification, where the webpki roots
+// refuse the self-signed issuer. There, ring installed as the process default
+// fails the same handshake on key exchange instead.
+#[cfg(feature = "tls-aws-lc-rs")]
+#[compio::test]
+async fn an_mlkem_only_server_reaches_certificate_verification_by_default() {
+  assert!(
+    CryptoProvider::get_default().is_none(),
+    "the precondition: no test in this binary installs a process default"
+  );
+  // Never joined: the client's refusal ends the handshake thread, and the
+  // client's side is what this test holds.
+  let (port, _handshake) = serve_one_handshake(mlkem_only());
+  let url = format!("wss://127.0.0.1:{port}/");
+  let result = compio::time::timeout(Duration::from_secs(20), connect(&url, ClientOptions::new()))
+    .await
+    .expect("the refused wss:// connection timed out");
+
+  let error = match result {
+    Err(ConnectError::Io(error)) => error,
+    Err(other) => panic!("expected the TLS handshake to fail, got {other:?}"),
+    Ok(_) => panic!("a certificate no webpki root vouches for was accepted"),
+  };
+  let verdict = error
+    .get_ref()
+    .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+  assert!(
+    matches!(
+      verdict,
+      Some(rustls::Error::InvalidCertificate(
+        rustls::CertificateError::UnknownIssuer
+      ))
+    ),
+    "expected key exchange to pass and the webpki roots to refuse the issuer, got {error:?}"
+  );
+}

@@ -170,22 +170,6 @@ jobs:
       # nightly-only doc-continuity check would vanish silently the day this
       # job is edited, and a green run would not say so.
       - run: cargo run -p xtask -- doc-check --require-all
-      # TEMPORARY (#106 phase 2 round A): removed in round B
-      # The bless is generated here, where nightly runs, because it cannot be
-      # generated locally. `continue-on-error` and `if: always()` let it run
-      # after the gated step above has failed on the missing snapshots.
-      - name: bless doc-check snapshots (TEMPORARY)
-        if: always()
-        continue-on-error: true
-        run: cargo run -p xtask -- doc-check --bless
-      # TEMPORARY (#106 phase 2 round A): removed in round B
-      - name: upload doc-check snapshots (TEMPORARY)
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: doc-check-snapshots
-          path: xtask/snapshots/
-          retention-days: 7
 
   hack:
     runs-on: ubuntu-latest

@@ -50,24 +50,3 @@ jobs:
       # `GATED_CRATES` claims. None of them is a skip, so none of them depends
       # on the flag that is missing here.
       - run: cargo run -p xtask -- doc-check
-      # TEMPORARY (#106 phase 2 round A): removed in round B
-      # `doc-check`'s doc-links pass runs this exact command and quotes only a
-      # 12-line tail of its output on failure, which cuts off the real error.
-      # This repeats it with its FULL output kept; `pipefail` keeps the exit
-      # status through `tee`.
-      - name: doc-links, full output (TEMPORARY)
-        if: always()
-        env:
-          RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
-        run: |
-          set -o pipefail
-          cargo doc --workspace --all-features --no-deps --document-private-items --keep-going 2>&1 | tee doc-links.log
-      # TEMPORARY (#106 phase 2 round A): removed in round B
-      - name: upload doc-links log (TEMPORARY)
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: doc-links-log
-          path: doc-links.log
-          retention-days: 7
-          if-no-files-found: warn

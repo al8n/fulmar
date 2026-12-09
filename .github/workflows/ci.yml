@@ -105,6 +105,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Fail if the committed QPACK tables drift from xtask/src/qpack_data.rs.
       - run: cargo run -p xtask -- qpack-codegen --check
+      # Where `unsafe` may be written: every library crate root at `forbid` or
+      # `deny` of `unsafe_code`, any `allow` of it only on a module
+      # `xtask/unsafe-allowlist.txt` names, and every crate that list names
+      # carrying the two `unsafe` lints and cargo-fuzz targets `fuzz-smoke`
+      # runs. `xtask/src/unsafe_check.rs` has the rules, and what it prints is
+      # its denominator.
+      - run: cargo run -p xtask -- unsafe-check
 
   clippy:
     runs-on: ubuntu-latest
@@ -571,6 +578,7 @@ jobs:
             .
             websocket-proto/fuzz
             h3-proto/fuzz
+            tests/unsafe-canary/fuzz
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
@@ -589,6 +597,28 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
           done
+      # MUST FAIL. `xtask unsafe-check` requires every allowlisted crate to have
+      # cargo-fuzz targets that this job runs, because cargo-fuzz builds them
+      # under AddressSanitizer; the canary is the allowlist's first entry, and
+      # its one target is the proof that the build reaches a listed crate's own
+      # code. Its manifest turns on `canary-oob` alone, and the target makes the
+      # one-byte read past a heap block on every input, so the first input has
+      # to crash with the report the `sanitizers` job matches as well.
+      - name: Fuzz canary — unsafe-canary must crash under AddressSanitizer (MUST FAIL)
+        working-directory: tests/unsafe-canary
+        run: |
+          log="$(mktemp)"
+          if cargo fuzz run oob --target x86_64-unknown-linux-gnu -- -runs=100 >"$log" 2>&1; then
+            echo "::error::unsafe-canary's fuzz target ran clean: the AddressSanitizer build did not reach the canary's defect"
+            cat "$log"
+            exit 1
+          fi
+          grep -qF 'ERROR: AddressSanitizer: heap-buffer-overflow' "$log" || {
+            echo "::error::unsafe-canary's fuzz target failed, but not with AddressSanitizer's heap-buffer-overflow report"
+            cat "$log"
+            exit 1
+          }
+          echo "unsafe-canary: the fuzz build reported the canary's out-of-bounds read"
 
   # Panic-freedom is enforced statically by the clippy lint wall above; this job
   # adds the link-time half. `no-panic` proves the core leaf primitives compile

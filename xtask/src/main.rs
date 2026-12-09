@@ -8,6 +8,7 @@ mod report;
 mod sha256;
 mod shim_check;
 mod symbols;
+mod unsafe_check;
 
 use std::{
   collections::BTreeMap,
@@ -125,6 +126,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       }
       miri_test::run(&crate_name, filter.as_deref())?;
     }
+    "unsafe-check" => {
+      if args.next().is_some() {
+        return Err("unsafe-check takes no arguments".into());
+      }
+      unsafe_check::run()?;
+    }
+    "gate-crates" => {
+      let miri = match args.next().as_deref() {
+        None => false,
+        Some("--miri") => true,
+        Some(other) => return Err(format!("unexpected gate-crates argument: {other}").into()),
+      };
+      if args.next().is_some() {
+        return Err("too many gate-crates arguments".into());
+      }
+      unsafe_check::print_gate_crates(miri)?;
+    }
     "-h" | "--help" | "help" => print_help(),
     other => return Err(format!("unknown command: {other}").into()),
   }
@@ -144,6 +162,8 @@ Usage:
   cargo run -p xtask -- doc-check [--require-all] [--bless]
   cargo run -p xtask -- shim-check
   cargo run -p xtask -- miri-test <crate> [test-name-filter]
+  cargo run -p xtask -- unsafe-check
+  cargo run -p xtask -- gate-crates [--miri]
 
 `auth-diff` runs `auth-corpus` against two revisions of `http-semantics` and
 reports every answer that moved, grouped by what moved about it, plus a
@@ -229,6 +249,21 @@ run prints its crate's total as a percentage of that ceiling, pass or fail.
 the two for one run and REFUSE any value looser than the ceiling they tighten,
 so either gate can be watched failing in seconds instead of in most of an hour.
 They are the only knobs, and the only direction they turn is stricter.
+
+`unsafe-check` holds where `unsafe` may be written: every library crate root at
+`forbid` or `deny` of `unsafe_code`; an `allow`, `expect` or `warn` of it only
+on a module the allowlist names; a crate with a listed module carrying
+`deny(unsafe_op_in_unsafe_fn)` and `deny(clippy::undocumented_unsafe_blocks)`
+at its root, and cargo-fuzz targets that `fuzz-smoke` runs. It reads tokens,
+not lines, so prose about the attribute is not the attribute, and it finds the
+module an attribute sits on by walking each crate's module tree from its root
+the way rustc does.
+
+`gate-crates` prints the crates the sanitizer and valgrind jobs run, one per
+line: the allowlisted crates, and every library crate whose manifest depends on
+a crate in `xtask/simd-deps.txt`. `--miri` prints the allowlisted crates alone,
+which is miri's set. The jobs loop over what it prints, so a crate cannot be
+listed and left out of a gate.
 ",
     quote_check::DEFAULT_DIR
   );

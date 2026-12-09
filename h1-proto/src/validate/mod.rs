@@ -1001,12 +1001,6 @@ impl CodingList {
     }
   }
 
-  /// Classifies the folded list.
-  ///
-  /// The checks are ordered by the strength of the rule they enforce: §6.3 item
-  /// 4's framing MUST is decided before §6.1's SHOULD-501, so `chunked, gzip`
-  /// (nothing frames the body) is a 400 while `gzip, chunked` (framed, but the
-  /// content beneath it is not decodable here) is a 501.
   /// Whether the whole combined value parsed as RFC 9112 §7's `#transfer-coding`
   /// — asked apart from what the codings MEAN, because the two questions have
   /// different answers on the two sides of the wire.
@@ -1020,6 +1014,12 @@ impl CodingList {
     !self.malformed && self.open.is_none()
   }
 
+  /// Classifies the folded list.
+  ///
+  /// The checks are ordered by the strength of the rule they enforce: §6.3 item
+  /// 4's framing MUST is decided before §6.1's SHOULD-501, so `chunked, gzip`
+  /// (nothing frames the body) is a 400 while `gzip, chunked` (framed, but the
+  /// content beneath it is not decodable here) is a 501.
   pub(crate) const fn verdict(&self) -> Codings {
     // First, and it is not merely an ordering: nothing below may be believed
     // about a list that did not parse. `chunked` in particular is never

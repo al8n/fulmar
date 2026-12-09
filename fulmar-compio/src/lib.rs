@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(missing_docs)]
+// Not in tests: the unit tests' counting allocator and in-memory duplex use `unsafe`.
+#![cfg_attr(not(test), forbid(unsafe_code))]
 
 mod conn;
 mod error;

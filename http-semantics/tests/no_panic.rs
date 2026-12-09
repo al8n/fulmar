@@ -23,13 +23,13 @@
 //! `multipart::Framer`, `range::multipart::ByteRangesReader`,
 //! `media::mime_content_type`, `method::is_safe`, `method::is_idempotent`,
 //! `grammar::comment_end`, `range::AcceptRanges`,
-//! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide` and
-//! `forwarding::via` are each link-checked via `#[no_panic]` shims — the
-//! join-aware RFC 9110 §5.6.1 list walk, whose cursors run over borrowed field
-//! lines the caller supplies, whose member boundaries cross the §5.2 join, and
-//! whose `parameter` production is chosen per field (§5.6.6's or §10.1.4's)
-//! and driven here as an OPAQUE argument so that both arms are proved rather
-//! than one folded away;
+//! `forwarding::parse_max_forwards`, `forwarding::MaxForwards::decide`,
+//! `forwarding::via` and `te::SenderTe` are each link-checked via `#[no_panic]`
+//! shims — the join-aware RFC 9110 §5.6.1 list walk, whose cursors run over
+//! borrowed field lines the caller supplies, whose member boundaries cross the
+//! §5.2 join, and whose `parameter` production is chosen per field (§5.6.6's or
+//! §10.1.4's) and driven here as an OPAQUE argument so that both arms are proved
+//! rather than one folded away;
 //! the §12.4.2 `qvalue` reader, whose position-scaled accumulation is this
 //! crate's only checked accumulation; the §12.5.1 weight selection, driven over
 //! the whole walk (the field's lines and the §5.2 join between them, the range
@@ -59,7 +59,10 @@
 //! second walk of the field's lines that hands its units back. And §7.6.2's
 //! `Max-Forwards`: the reader's checked fold, and the forwarding rule's checked
 //! decrement and clamp. And §7.6.3's `Via` walk, whose members end at a comma
-//! the comment reader has not claimed.
+//! the comment reader has not claimed. And §10.1.4's `TE` as a sender may write
+//! it: the member walk across the field's lines, the weight read by the
+//! §12.4.2 reader above, and a quoted value carried across the §5.2 join, an
+//! escape pending at the line's end included.
 //!
 //! **What that list does NOT cover is named where the shims are, not left to
 //! be inferred from its absence.** The `§11's authentication leaves` section
@@ -246,6 +249,7 @@ use http_semantics::{
   },
   range::{AcceptRanges, ContentRange, RangesSpecifier, Resolved, multipart::ByteRangesReader},
   retry_after::{RetryAfter, RetryAfterError, parse_retry_after_from},
+  te::{SenderTe, TeError},
   validator::{EntityTag, TagList},
 };
 
@@ -3043,6 +3047,68 @@ fn via_is_panic_free() {
     (&[], 0),
   ] {
     assert_eq!(shim_via(black_box(lines)), want, "{lines:?}");
+  }
+}
+
+// ── RFC 9110 §10.1.4's `TE`, as a sender writes it ────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `te::SenderTe` — every line pushed through the sender's walk:
+  /// the member loop and its separator, `trailers`'s own check, the parameter
+  /// loop with its whitespace test around each `=`, the weight read by
+  /// `media::parse_qvalue`, and a quoted value resumed across the §5.2 join.
+  ///
+  /// Folds the three answers into one small integer — the fault in the low
+  /// bits, `stray_comma` and `names_chunked` above them — so none of the three
+  /// can be dropped as dead.
+  fn shim_sender_te(lines: &[&[u8]]) -> u8 {
+    let mut te = SenderTe::new();
+    for line in lines {
+      te.push(line);
+    }
+    let fault = match te.fault() {
+      None => 0,
+      Some(TeError::Malformed) => 1,
+      Some(TeError::BadWhitespace) => 2,
+      Some(TeError::TrailersNotBare) => 3,
+      Some(TeError::NotAQvalue) => 4,
+      Some(TeError::WeightNotLast) => 5,
+      // `#[non_exhaustive]`: a fault this file has not been taught yet.
+      Some(_) => 6,
+    };
+    fault | (u8::from(te.stray_comma()) << 3) | (u8::from(te.names_chunked()) << 4)
+  }
+}
+
+#[test]
+fn sender_te_is_panic_free() {
+  for (lines, want) in [
+    // What a sender may write: RFC 9112 §7.4's example, a weight in either
+    // case, a coding named `chunked`, and a quoted value across the join — an
+    // escape left pending at the line's end among them.
+    (&[b"trailers, deflate;q=0.5".as_slice()][..], 0),
+    (&[b"gzip;level=1;Q=1.000"], 0),
+    (&[b"chunked;q=1"], 16),
+    (&[b"gzip;p=\"a", b"b\";q=0.5", b"chunked"], 16),
+    (&[b"gzip;p=\"a\\", b"\""], 0),
+    // The empty value, no line at all, and the empty elements a sender may
+    // not write.
+    (&[b""], 0),
+    (&[], 0),
+    (&[b"gzip,"], 8),
+    (&[b"", b""], 8),
+    // Every fault, each with its own number.
+    (&[b"@"], 1),
+    (&[b"gzip;p=\"a"], 1),
+    (&[b"x;p ="], 1),
+    (&[b"example;mode = fast"], 2),
+    (&[b"example;mode= fast"], 2),
+    (&[b"trailers;x=y"], 3),
+    (&[b"deflate;q=0.1234"], 4),
+    (&[b"deflate;q=\"0.5\""], 4),
+    (&[b"deflate;q=0.5;level=1"], 5),
+  ] {
+    assert_eq!(shim_sender_te(black_box(lines)), want, "{lines:?}");
   }
 }
 

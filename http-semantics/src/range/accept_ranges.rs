@@ -76,8 +76,14 @@ where
   /// §14.1.2's unit. [`units`](Self::units) hands back the sender's own bytes.
   ///
   /// `Clone` on `L` is what lets [`units`](Self::units) walk the lines a second
-  /// time instead of storing what the first walk found. An array of lines is
-  /// `Clone`, so is a slice's `iter().copied()`, and so is `h1-proto`'s
+  /// time instead of storing what the first walk found, and it carries a
+  /// CONTRACT the bound cannot state: every clone of `lines` yields the same
+  /// lines, in the same order. This check walks one clone and every later
+  /// [`units`](Self::units) walks another, so a source whose clones share state
+  /// — a `core::iter::from_fn` over a `Cell`, say — hands each walk whatever
+  /// the walk before it left, and [`units`](Self::units) then reports a list
+  /// other than the one checked here, a unit short. An array of lines keeps the
+  /// contract, so does a slice's `iter().copied()`, and so does `h1-proto`'s
   /// `HeadView::header_all`, which is `Clone` for the same reason.
   ///
   /// # Errors
@@ -112,6 +118,10 @@ where
   /// is a NAME rather than a span whose grammar is left to someone else: what
   /// a unit this crate does not read MEANS is its own specification's, and
   /// what it may be spelled in is not.
+  ///
+  /// The walk is over a fresh clone of the lines, so these are the units
+  /// [`parse`](Self::parse) checked only when the line source keeps the contract
+  /// stated there: every clone yields the same lines.
   pub fn units(&self) -> impl Iterator<Item = &'a [u8]> + use<'a, L> {
     self.lines.clone().into_iter().flat_map(list_elements)
   }

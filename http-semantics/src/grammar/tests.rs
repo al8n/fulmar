@@ -3139,7 +3139,7 @@ fn a_comment_ends_past_its_outermost_parenthesis() {
   // second level are one level deeper than the first.
   let mut flat = [b')'; 202];
   flat[0] = b'(';
-  for pair in flat[1..201].chunks_exact_mut(2) {
+  for pair in flat[1..201].as_chunks_mut::<2>().0 {
     pair[0] = b'(';
   }
   assert_eq!(comment_end(&flat, 0), Ok(202));

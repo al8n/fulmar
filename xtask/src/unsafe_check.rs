@@ -382,7 +382,7 @@ fn check(
          AddressSanitizer in `{FUZZ_JOB}`; give it targets in the PR that lists it."
       ));
     }
-    if !fuzzed.iter().any(|fuzzed| *fuzzed == dir) {
+    if !fuzzed.contains(&dir) {
       report.fail(format!(
         "`{name}` has an allowlisted module, and no step of {WORKFLOW}'s `{FUZZ_JOB}` job has \
          `working-directory: {dir}` and runs `cargo fuzz run`.\n  Targets that `{FUZZ_JOB}` \

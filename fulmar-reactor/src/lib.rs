@@ -12,7 +12,7 @@ mod handshake;
 mod maybe_tls;
 mod options;
 mod runtime;
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
 mod tls;
 mod url;
 
@@ -30,17 +30,34 @@ use websocket_proto::handshake::h1::ServerHandshake;
 pub use websocket_proto::{Negotiated, connection::Closed, frame::CloseCode, message::Message};
 
 /// Connects to a `ws://` or `wss://` URL and completes the opening
-/// handshake, dialing and timing over the runtime `N`.
+/// handshake, dialing and timing over the runtime `N`. Prefer the
+/// runtime-specific `tokio::connect` / `smol::connect` wrappers.
 ///
-/// `wss://` needs the `tls` feature. The default trust anchors are the
-/// webpki (Mozilla) roots — the platform certificate store is **not**
-/// consulted, so corporate or custom CAs need a caller-built connector via
-/// `ClientOptions::with_tls_connector`. Prefer the runtime-specific
-/// `tokio::connect` / `smol::connect` wrappers.
+/// `wss://` needs a TLS feature, and the feature names rustls's crypto
+/// provider: `tls-ring`, `tls-aws-lc-rs`, or `tls`, an alias of `tls-ring`.
+/// The default trust anchors are the webpki (Mozilla) roots — the platform
+/// certificate store is **not** consulted, so corporate or custom CAs need a
+/// caller-built connector via `ClientOptions::with_tls_connector`.
 ///
-/// All three are named in plain code rather than linked: each exists only under
-/// its own feature (`tls`, `tokio`, `smol`), and an intra-doc link to a gated
-/// item is a rustdoc error in every build without it.
+/// Without a caller-built connector, the crypto provider is the first of:
+///
+/// 1. the process default, when the application installed one with rustls's
+///    `CryptoProvider::install_default` (a FIPS provider, say); this crate
+///    never installs one itself;
+/// 2. aws-lc-rs, when `tls-aws-lc-rs` is on, so both provider features
+///    together choose aws-lc-rs;
+/// 3. ring.
+///
+/// That default configuration is built by the first `wss://` connection that
+/// uses it and shared by every later one in the process, so TLS 1.3 sessions
+/// resume across reconnects. It follows that a process default installed after
+/// that first connection is not picked up, and that a caller wanting isolated
+/// sessions or another provider passes its own connector.
+///
+/// `ClientOptions::with_tls_connector`, `tokio::connect` and `smol::connect`
+/// are named in plain code rather than linked: each exists only under its own
+/// features, and an intra-doc link to a gated item is a rustdoc error in every
+/// build without it.
 pub async fn connect<N: Net>(
   url: &str,
   options: ClientOptions,
@@ -52,25 +69,25 @@ pub async fn connect<N: Net>(
   ConnectError,
 > {
   let parsed = url::WsUrl::parse(url)?;
-  #[cfg(not(feature = "tls"))]
+  #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
   if parsed.tls {
     return Err(ConnectError::UnsupportedScheme);
   }
   fulmar_trace::debug!(url, "connecting");
   let tcp = N::TcpStream::connect((parsed.host_for_dial(), parsed.port)).await?;
   let stream = if parsed.tls {
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     {
-      let connector = options
-        .tls
-        .clone()
-        .unwrap_or_else(tls::default_tls_connector);
+      let connector = match options.tls.clone() {
+        Some(connector) => connector,
+        None => tls::default_tls_connector()?,
+      };
       let domain = rustls::pki_types::ServerName::try_from(parsed.host_for_dial().to_string())
         .map_err(|_| ConnectError::InvalidUrl("invalid TLS server name"))?;
       MaybeTls::Tls(Box::new(connector.connect(domain, tcp).await?))
     }
-    #[cfg(not(feature = "tls"))]
-    unreachable!("wss:// is rejected above without the tls feature")
+    #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+    unreachable!("wss:// is rejected above without a TLS feature")
   } else {
     MaybeTls::Plain(tcp)
   };

@@ -19,7 +19,7 @@ pub struct ClientOptions {
   pub(crate) max_message_size: Option<usize>,
   #[cfg(feature = "deflate")]
   pub(crate) deflate: Option<websocket_proto::negotiation::DeflateOffer>,
-  #[cfg(feature = "tls")]
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
   pub(crate) tls: Option<compio_tls::TlsConnector>,
 }
 
@@ -37,7 +37,7 @@ impl core::fmt::Debug for ClientOptions {
       .field("max_message_size", &self.max_message_size);
     #[cfg(feature = "deflate")]
     debug.field("deflate_offered", &self.deflate.is_some());
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     debug.field("tls", &self.tls.is_some());
     debug.finish_non_exhaustive()
   }
@@ -114,9 +114,15 @@ impl ClientOptions {
     self
   }
 
-  /// TLS connector for `wss://` (replaces the webpki-roots default).
-  #[cfg(feature = "tls")]
-  #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
+  /// TLS connector for `wss://`, in place of the default.
+  ///
+  /// The default trusts the webpki (Mozilla) roots over the crypto provider
+  /// [`connect`](crate::connect) describes, and is one configuration shared by
+  /// every default connection in the process. A connector of the caller's own
+  /// is how to trust other roots, use another provider, or keep this
+  /// connection's TLS sessions apart from the others.
+  #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+  #[cfg_attr(docsrs, doc(cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))))]
   #[must_use]
   pub fn with_tls_connector(mut self, connector: compio_tls::TlsConnector) -> Self {
     self.tls = Some(connector);

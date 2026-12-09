@@ -8,6 +8,8 @@ mod handshake;
 mod into_duplex;
 mod maybe_tls;
 mod options;
+#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+mod tls;
 mod url;
 
 pub use conn::{ClientRole, ReadHalf, ServerRole, WebSocket, WriteHalf};
@@ -22,33 +24,54 @@ pub type ClientWebSocket = WebSocket<ClientRole, MaybeTls>;
 /// Connects to a `ws://` or `wss://` URL and completes the opening
 /// handshake.
 ///
-/// `wss://` needs the `tls` feature. The default trust anchors are the
-/// webpki (Mozilla) roots — the platform certificate store is **not**
-/// consulted, so corporate or otherwise custom CAs need a caller-built
-/// connector via `ClientOptions::with_tls_connector` — named in plain code
-/// rather than linked, because it exists only under `tls` and an intra-doc link
+/// `wss://` needs a TLS feature, and the feature names rustls's crypto
+/// provider: `tls-ring`, `tls-aws-lc-rs`, or `tls`, an alias of `tls-ring`.
+/// The default trust anchors are the webpki (Mozilla) roots — the platform
+/// certificate store is **not** consulted, so corporate or otherwise custom
+/// CAs need a caller-built connector via `ClientOptions::with_tls_connector`.
+///
+/// Without a caller-built connector, the crypto provider is the first of:
+///
+/// 1. the process default, when the application installed one with rustls's
+///    `CryptoProvider::install_default` (a FIPS provider, say); this crate
+///    never installs one itself;
+/// 2. aws-lc-rs, when `tls-aws-lc-rs` is on, so both provider features
+///    together choose aws-lc-rs;
+/// 3. ring.
+///
+/// That default configuration is built by the first `wss://` connection that
+/// uses it and shared by every later one in the process, so TLS 1.3 sessions
+/// resume across reconnects. It follows that a process default installed after
+/// that first connection is not picked up, and that a caller wanting isolated
+/// sessions or another provider passes its own connector.
+///
+/// `ClientOptions::with_tls_connector` is named in plain code rather than
+/// linked, because it exists only under the TLS features and an intra-doc link
 /// to a gated item is a rustdoc error in every build without it.
 pub async fn connect(
   url: &str,
   options: ClientOptions,
 ) -> Result<(ClientWebSocket, ConnectResponse), ConnectError> {
   let parsed = url::WsUrl::parse(url)?;
-  #[cfg(not(feature = "tls"))]
+  #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
   if parsed.tls {
     return Err(ConnectError::UnsupportedScheme);
   }
   fulmar_trace::debug!(url, "connecting");
   let tcp = compio_net::TcpStream::connect((parsed.host_for_dial(), parsed.port)).await?;
   let stream = if parsed.tls {
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     {
-      let connector = options.tls.clone().unwrap_or_else(default_tls_connector);
+      let connector = match options.tls.clone() {
+        Some(connector) => connector,
+        None => tls::default_tls_connector()?,
+      };
       MaybeTls::Tls(Box::new(
         connector.connect(parsed.host_for_dial(), tcp).await?,
       ))
     }
-    #[cfg(not(feature = "tls"))]
-    unreachable!("wss:// is rejected above without the tls feature")
+    #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc-rs")))]
+    unreachable!("wss:// is rejected above without a TLS feature")
   } else {
     MaybeTls::plain(tcp)
   };
@@ -173,19 +196,6 @@ impl<D: Duplex> PendingAccept<D> {
   pub async fn reject(mut self, status: u16, reason: &str) -> Result<(), AcceptError> {
     handshake::finish_reject(&mut self.stream, self.handshake, status, reason).await
   }
-}
-
-/// rustls client config trusting the webpki (Mozilla) roots — deterministic
-/// builds, no platform cert store reads. Callers needing custom CAs supply
-/// their own connector through [`ClientOptions::with_tls_connector`].
-#[cfg(feature = "tls")]
-fn default_tls_connector() -> compio_tls::TlsConnector {
-  let mut roots = rustls::RootCertStore::empty();
-  roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-  let config = rustls::ClientConfig::builder()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-  compio_tls::TlsConnector::from(std::sync::Arc::new(config))
 }
 
 #[cfg(test)]

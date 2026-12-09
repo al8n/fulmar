@@ -160,6 +160,15 @@ jobs:
       # lint wall, and where a library change that breaks it reds on the pull
       # request that makes it rather than on every pull request after it.
       - run: cargo clippy -p perf --benches -- -D warnings
+      # The canary's three defects, linted one configuration each. The
+      # `--workspace --all-features` run above builds the canary with every
+      # canary feature on, which arms none of them (its `build.rs`), so without
+      # these three no lint ever reads the `unsafe` blocks whose `SAFETY:`
+      # comments `clippy::undocumented_unsafe_blocks` checks. Nothing here runs
+      # a test.
+      - run: cargo clippy -p unsafe-canary --features canary-oob --tests -- -D warnings
+      - run: cargo clippy -p unsafe-canary --features canary-uninit --tests -- -D warnings
+      - run: cargo clippy -p unsafe-canary --features canary-alias --tests -- -D warnings
 
   doc:
     runs-on: ubuntu-latest
@@ -199,6 +208,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
+      # `unsafe-canary` is never listed here: `--each-feature` turns its
+      # features on one at a time, which is exactly what arms each deliberate
+      # defect, and `cargo hack test` would then RUN it, outside the only jobs
+      # whose tools can read it.
       - run: cargo hack build -p websocket-proto --each-feature
       - run: cargo hack test -p websocket-proto --each-feature
       - run: cargo hack build -p http-semantics --each-feature
@@ -260,6 +273,13 @@ jobs:
       - run: cargo test -p fulmar-compio --all-features
       - run: cargo test -p fulmar-reactor --all-features
       - run: cargo test -p fulmar --all-features
+      # The canary with no feature on, the configuration its crate root
+      # promises executes no `unsafe`. Every defect sits behind a feature the
+      # gate jobs turn on one at a time, and `--all-features` would arm none of
+      # them either (`tests/unsafe-canary/build.rs`), so this line is safe in
+      # either spelling; it is written without features because that is the
+      # promise it checks.
+      - run: cargo test -p unsafe-canary
       # The gates' own suite. `doc-check` runs in the `doc` job above and
       # `quote-check` in `docs.yml`, but until this step existed nothing in CI
       # ran the tests that check THEM — so a gate that had stopped biting still

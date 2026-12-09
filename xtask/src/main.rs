@@ -117,14 +117,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       shim_check::run()?;
     }
     "miri-test" => {
-      let Some(crate_name) = args.next() else {
+      let mut borrows = None;
+      let mut canary = None;
+      let mut positional = Vec::new();
+      while let Some(arg) = args.next() {
+        if arg == "--borrows" {
+          borrows = Some(args.next().ok_or("--borrows needs `stacked` or `tree`")?);
+        } else if arg == "--canary" {
+          canary = Some(args.next().ok_or("--canary needs a `canary-…` feature")?);
+        } else if arg.starts_with("--") {
+          return Err(format!("unexpected miri-test argument: {arg}").into());
+        } else {
+          positional.push(arg);
+        }
+      }
+      let gate = match borrows {
+        Some(borrows) => Some(miri_test::Gate::new(&borrows, canary)?),
+        None if canary.is_some() => {
+          return Err("--canary needs --borrows: a canary runs under a borrow model".into());
+        }
+        None => None,
+      };
+      let mut positional = positional.into_iter();
+      let Some(crate_name) = positional.next() else {
         return Err("miri-test needs a crate name".into());
       };
-      let filter = args.next();
-      if args.next().is_some() {
+      let filter = positional.next();
+      if positional.next().is_some() {
         return Err("too many miri-test arguments".into());
       }
-      miri_test::run(&crate_name, filter.as_deref())?;
+      miri_test::run(&crate_name, filter.as_deref(), gate.as_ref())?;
     }
     "unsafe-check" => {
       if args.next().is_some() {
@@ -162,6 +184,7 @@ Usage:
   cargo run -p xtask -- doc-check [--require-all] [--bless]
   cargo run -p xtask -- shim-check
   cargo run -p xtask -- miri-test <crate> [test-name-filter]
+  cargo run -p xtask -- miri-test --borrows <stacked|tree> [--canary <feature>] <crate> [test-name-filter]
   cargo run -p xtask -- unsafe-check
   cargo run -p xtask -- gate-crates [--miri]
 
@@ -249,6 +272,14 @@ run prints its crate's total as a percentage of that ceiling, pass or fail.
 the two for one run and REFUSE any value looser than the ceiling they tighten,
 so either gate can be watched failing in seconds instead of in most of an hour.
 They are the only knobs, and the only direction they turn is stricter.
+
+`miri-test --borrows stacked` and `--borrows tree` are the runs the
+`miri-gates` job makes over the crates `xtask/unsafe-allowlist.txt` lists:
+`-Zmiri-strict-provenance` under Stacked Borrows, or under Tree Borrows, with
+the same two budgets. Such a run owns `MIRIFLAGS` outright and refuses one the
+caller set, because the flags are the gate. `--canary <feature>` runs that one
+`canary-…` feature in place of `--all-features`, which is how the job runs its
+canary, whose failure it then checks for miri's own words.
 
 `unsafe-check` holds where `unsafe` may be written: every library crate root at
 `forbid` or `deny` of `unsafe_code`; an `allow`, `expect` or `warn` of it only

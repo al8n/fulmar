@@ -194,6 +194,16 @@ pub fn print_gate_crates(miri: bool) -> Result<(), Error> {
   Ok(())
 }
 
+/// The allowlisted crates, each once: miri's set, read for `miri-test`'s
+/// arithmetic without the rest of the check.
+pub fn allowlisted_crates(workspace: &Path) -> Result<Vec<String>, Error> {
+  let crates: BTreeSet<String> = read_allowlist(workspace)?
+    .into_iter()
+    .map(|entry| entry.krate)
+    .collect();
+  Ok(crates.into_iter().collect())
+}
+
 /// One workspace package, as `cargo metadata` describes it.
 struct Package {
   name: String,

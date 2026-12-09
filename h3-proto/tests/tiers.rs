@@ -609,8 +609,8 @@ fn bare_tier_reset_purges_queued_same_stream_data() {
 
 /// GOAWAY both ways with no heap. A server's GOAWAY goes out on its control stream
 /// carrying the stream ID above its tunnel, and a request stream arriving at that ID
-/// is rejected (its tombstone fits the fixed set); a client that receives a GOAWAY
-/// raises `Event::GoAway` and opens no request.
+/// is rejected in both directions; a client that receives a GOAWAY raises
+/// `Event::GoAway` and opens no request.
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
 #[test]
 fn bare_tier_goaway_both_ways() {
@@ -632,14 +632,25 @@ fn bare_tier_goaway_both_ways() {
   while server.poll_transmit().is_some() {}
   server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
   server.provide_stream(StreamRole::Request, StreamId::new(0));
-  assert_eq!(server.goaway(), Ok(4), "the stream ID above the tunnel's");
+  assert_eq!(
+    server.goaway(),
+    Ok(Some(4)),
+    "the stream ID above the tunnel's"
+  );
   server.provide_stream(StreamRole::Request, StreamId::new(4));
-  // The rejection goes out first, then the GOAWAY on the control stream.
+  // The rejection goes out first — RESET_STREAM, then STOP_SENDING — then the GOAWAY
+  // on the control stream.
   let reset = server.poll_transmit().expect("the rejection").kind();
   assert!(
     matches!(reset, StreamKind::ResetStream { id, code }
       if id == StreamId::new(4) && code == H3Error::RequestRejected.code()),
     "a request at the GOAWAY's ID is rejected, got {reset:?}"
+  );
+  let stop = server.poll_transmit().expect("the stop").kind();
+  assert!(
+    matches!(stop, StreamKind::StopSending { id, code }
+      if id == StreamId::new(4) && code == H3Error::RequestRejected.code()),
+    "and told to stop sending, got {stop:?}"
   );
   let goaway_on_control = {
     let t = server.poll_transmit().expect("the GOAWAY");
@@ -673,6 +684,46 @@ fn bare_tier_goaway_both_ways() {
   assert_eq!(client.peer_goaway(), Some(4));
   assert_eq!(client.poll_event(), Some(Event::GoAway(4)));
   assert_eq!(client.open_with(REQUEST_HEADERS), Err(Error::GoingAway));
+}
+
+/// Rejections after a GOAWAY take no tombstone, so the bare tier's fixed set — four
+/// slots — never fills, however many come. Each rejected stream's FIN arrives before
+/// its abort is polled, the order in which a per-stream tombstone would be cleared by
+/// the FIN, recreated by the next reconcile, and never cleared again: the fifth such
+/// rejection would then fail the connection with H3_EXCESSIVE_LOAD.
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_goaway_rejections_take_no_tombstones() {
+  let mut request_headers = [0u8; HDR_CAP];
+  let mut control_payload = [0u8; CTRL_CAP];
+  let mut tx_bytes = [0u8; TX_BYTES_CAP];
+  let mut event_slots = [None; EVENT_QUEUE_CAP];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+  let mut server = BorrowedConnection::<Server>::with_buffers(
+    &mut request_headers[..],
+    &mut control_payload[..],
+    &mut tx_bytes[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+    &mut stream_slots[..],
+  );
+  server.start().expect("start failed");
+  while server.poll_transmit().is_some() {}
+  server.provide_stream(StreamRole::ControlOut, StreamId::new(3));
+  server.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(server.goaway(), Ok(Some(4)));
+  while server.poll_transmit().is_some() {}
+  for n in 1..=6u64 {
+    let id = StreamId::new(4 * n);
+    server.provide_stream(StreamRole::Request, id);
+    server.handle_stream_fin(id);
+    while server.poll_transmit().is_some() {}
+  }
+  assert!(
+    server.poll_event().is_none(),
+    "six rejections never fill the four tombstone slots: no ConnError"
+  );
 }
 
 #[test]

@@ -340,6 +340,12 @@ impl<Mo: Mode> Harness<Mo> {
         self.drain_events();
         return;
       }
+      StreamKind::StopSending { .. } => {
+        // A `STOP_SENDING` asks the peer to stop its sending half. This core takes no
+        // input for it — the peer's driver answers with a `RESET_STREAM` of its own —
+        // so there is nothing to deliver.
+        return;
+      }
     };
     // FIN carries no bytes for this harness; the request FSM models FIN via its
     // own `fin()`, which these tests do not exercise.
@@ -9621,19 +9627,20 @@ fn goaways_before_a_poll_hold_one_event_slot() {
 #[test]
 fn goaway_flood_does_not_crowd_out_lifecycle_events() {
   // More GOAWAYs than the event queue has slots, then the peer resets the tunnel: the
-  // `Reset` still finds a slot behind the one coalesced `GoAway`.
+  // GOAWAY notice takes no queue slot, so the `Reset` is queued and comes out first,
+  // and the one coalesced `GoAway` follows it.
   let tunnel = StreamId::new(0);
   let mut c = client_open_at_tunnel_boundary(tunnel);
   for id in (4..=44u64).rev().step_by(4) {
     assert_eq!(feed_control(&mut c, &goaway_frame(id)), Ok(()));
   }
   c.handle_stream_reset(tunnel, 0x010c);
-  assert_eq!(c.poll_event(), Some(Event::GoAway(4)));
   assert_eq!(
     c.poll_event(),
     Some(Event::Reset(0x010c)),
-    "the lifecycle event behind the GOAWAYs is not lost"
+    "the lifecycle event is not lost to the GOAWAYs"
   );
+  assert_eq!(c.poll_event(), Some(Event::GoAway(4)));
   assert_eq!(c.poll_event(), None);
 }
 
@@ -9755,15 +9762,47 @@ fn open_with_after_goaway_is_going_away() {
 }
 
 #[test]
-fn open_with_sent_before_goaway_stays_a_no_op() {
-  // A request sent before the GOAWAY arrived is in transit (RFC 9114 §5.2): the
-  // repeat call is still the idempotent no-op rather than a refusal, and the request
-  // is neither withdrawn nor sent twice.
+fn goaway_withdraws_a_connect_request_not_yet_handed_to_the_driver() {
+  // `open_with` queued the CONNECT request, and the GOAWAY arrives before the driver
+  // polled it. Yielding the `OpenRequest` now would tell the driver to open a request
+  // stream after receipt, which RFC 9114 §5.2 forbids, so it is withdrawn and
+  // `open_with` refuses from then on.
   let mut c = client_after_peer_settings(&[0x08, 0x01]);
   c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
   assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  let mut kinds = Vec::new();
+  while let Some(t) = c.poll_transmit() {
+    kinds.push(t.kind());
+  }
+  assert!(
+    !kinds.contains(&StreamKind::OpenRequest),
+    "the unsent CONNECT request is withdrawn, got {kinds:?}"
+  );
+  assert!(!c.request_sent, "it counts as never sent");
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+}
+
+#[test]
+fn goaway_leaves_a_handed_over_connect_request_to_finish() {
+  // A CONNECT request the driver already holds — here partly written — was initiated
+  // before the GOAWAY arrived: it is not withdrawn, its remainder is re-yielded, and
+  // the repeat `open_with` stays the idempotent no-op.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("the CONNECT request");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  c.consume_transmit(1);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  {
+    let t = c.poll_transmit().expect("the rest of the CONNECT request");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    assert_eq!(t.len(), total - 1, "resumed after the written byte");
+  }
   assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Ok(()));
-  assert_eq!(drain_transmits(&mut c), 1, "the one CONNECT request");
+  assert!(c.poll_transmit().is_none(), "sent once, not resent");
 }
 
 #[test]
@@ -9878,7 +9917,7 @@ fn start_and_open_setup<Ro: Role, Mo: Mode>(
 fn client_goaway_carries_push_id_zero_on_its_control_stream() {
   let mut c = Connection::<Client>::new();
   let control = start_and_open_setup(&mut c, 2);
-  assert_eq!(c.goaway(), Ok(0));
+  assert_eq!(c.goaway(), Ok(Some(0)));
   {
     let t = c.poll_transmit().expect("the GOAWAY is enqueued at once");
     assert_eq!(t.kind(), StreamKind::Existing(control));
@@ -9887,7 +9926,7 @@ fn client_goaway_carries_push_id_zero_on_its_control_stream() {
   }
   assert!(c.poll_transmit().is_none());
   // The identifier is fixed by the first call: a repeat returns it, sends nothing.
-  assert_eq!(c.goaway(), Ok(0));
+  assert_eq!(c.goaway(), Ok(Some(0)));
   assert!(c.poll_transmit().is_none(), "one GOAWAY, sent once");
   assert!(
     !c.is_terminal(),
@@ -9900,7 +9939,7 @@ fn server_goaway_is_the_stream_id_above_every_accepted_request() {
   // Nothing accepted yet: GOAWAY(0) — no request will be processed.
   let mut s = Connection::<Server, General>::new();
   start_and_open_setup(&mut s, 7);
-  assert_eq!(s.goaway(), Ok(0));
+  assert_eq!(s.goaway(), Ok(Some(0)));
   // Requests 0, 8 and 4 accepted, in that order (QUIC streams arrive in any order):
   // GOAWAY(12), the next request stream after 8.
   let mut s = Connection::<Server, General>::new();
@@ -9908,7 +9947,7 @@ fn server_goaway_is_the_stream_id_above_every_accepted_request() {
   for id in [0u64, 8, 4] {
     s.provide_stream(StreamRole::Request, StreamId::new(id));
   }
-  assert_eq!(s.goaway(), Ok(12));
+  assert_eq!(s.goaway(), Ok(Some(12)));
   let t = s.poll_transmit().expect("the GOAWAY is enqueued at once");
   assert_eq!(t.kind(), StreamKind::Existing(control));
   assert_eq!(
@@ -9931,7 +9970,7 @@ fn server_rejects_requests_at_or_above_its_goaway_and_serves_those_below() {
   for id in [0u64, 8] {
     s.provide_stream(StreamRole::Request, StreamId::new(id));
   }
-  assert_eq!(s.goaway(), Ok(12));
+  assert_eq!(s.goaway(), Ok(Some(12)));
   assert_eq!(drain_transmits(&mut s), 1, "the GOAWAY");
   for id in [4u64, 12, 16] {
     s.provide_stream(StreamRole::Request, StreamId::new(id));
@@ -9987,7 +10026,7 @@ fn a_burst_of_requests_after_goaway_does_not_fail_the_connection() {
   // graceful shutdown with H3_EXCESSIVE_LOAD; every stream is still rejected.
   let mut s = Connection::<Server, General>::new();
   start_and_open_setup(&mut s, 7);
-  assert_eq!(s.goaway(), Ok(0));
+  assert_eq!(s.goaway(), Ok(Some(0)));
   drain_transmits(&mut s);
   for n in 0..8u64 {
     s.provide_stream(StreamRole::Request, StreamId::new(4 * n));
@@ -10027,7 +10066,7 @@ fn server_goaway_keeps_the_accepted_tunnel_and_its_close() {
   );
   let tunnel = StreamId::new(0);
   s.provide_stream(StreamRole::Request, tunnel);
-  assert_eq!(s.goaway(), Ok(4));
+  assert_eq!(s.goaway(), Ok(Some(4)));
   s.provide_stream(StreamRole::Request, StreamId::new(4));
   deliver_connect_request(&mut s, tunnel);
   s.accept_with(&RESPONSE[..])
@@ -10070,7 +10109,7 @@ fn client_opens_no_request_after_its_own_goaway() {
   let mut c = general_client_after_peer_settings();
   c.open_request(StreamId::new(0), &GET_REQUEST[..])
     .expect("open before the GOAWAY");
-  assert_eq!(c.goaway(), Ok(0));
+  assert_eq!(c.goaway(), Ok(Some(0)));
   assert_eq!(
     c.open_request(StreamId::new(4), &GET_REQUEST[..]),
     Err(Error::GoingAway)
@@ -10087,7 +10126,7 @@ fn client_goaway_rejects_none_of_its_own_requests() {
   // sent before is still registered when the driver reports the stream.
   let mut c = client_after_peer_settings(&[0x08, 0x01]);
   c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
-  assert_eq!(c.goaway(), Ok(0));
+  assert_eq!(c.goaway(), Ok(Some(0)));
   let tunnel = StreamId::new(0);
   c.provide_stream(StreamRole::Request, tunnel);
   assert_eq!(c.tunnel_id, Some(tunnel), "registered as the tunnel");
@@ -10108,7 +10147,7 @@ fn goaway_waits_for_the_control_stream_then_goes_out_once() {
   // soon as the id is known — after the SETTINGS that open that stream.
   let mut c = Connection::<Client>::new();
   c.start().expect("start");
-  assert_eq!(c.goaway(), Ok(0));
+  assert_eq!(c.goaway(), Ok(Some(0)));
   let mut setup = Vec::new();
   while let Some(t) = c.poll_transmit() {
     setup.push(t.kind());
@@ -10146,7 +10185,7 @@ fn goaway_under_a_full_ring_is_deferred_not_lost() {
   c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
   assert_eq!(
     c.goaway(),
-    Ok(0),
+    Ok(Some(0)),
     "the shutdown begins even with no room to send it"
   );
   let mut sent = Vec::new();
@@ -10174,7 +10213,7 @@ fn goaway_before_start_or_after_failure_is_closed() {
   // A GOAWAY still waiting for its control stream when the connection fails is never
   // sent: a failed connection emits nothing.
   c.start().expect("start");
-  assert_eq!(c.goaway(), Ok(0));
+  assert_eq!(c.goaway(), Ok(Some(0)));
   drain_transmits(&mut c);
   c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
   c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
@@ -10191,7 +10230,7 @@ fn goaway_after_close_still_goes_out_and_the_close_is_unchanged() {
   let mut c = client_open_at_tunnel_boundary(tunnel);
   c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
   c.close();
-  assert_eq!(c.goaway(), Ok(0));
+  assert_eq!(c.goaway(), Ok(Some(0)));
   let mut fins = 0usize;
   let mut goaways = 0usize;
   while let Some(t) = c.poll_transmit() {
@@ -10218,7 +10257,7 @@ fn server_goaway_reaches_the_client_end_to_end() {
     .expect("open");
   h.pump();
   assert_eq!(h.server_request_ids, std::vec![accepted]);
-  assert_eq!(h.server.goaway(), Ok(12));
+  assert_eq!(h.server.goaway(), Ok(Some(12)));
   h.pump();
   assert_eq!(h.client_goaway, Some(12));
   assert_eq!(h.client.peer_goaway(), Some(12));
@@ -10241,9 +10280,252 @@ fn server_goaway_reaches_the_client_end_to_end() {
 fn client_goaway_reaches_the_server_end_to_end() {
   let mut h: Harness<General> = Harness::new();
   h.exchange_settings();
-  assert_eq!(h.client.goaway(), Ok(0));
+  assert_eq!(h.client.goaway(), Ok(Some(0)));
   h.pump();
   assert_eq!(h.server_goaway, Some(0));
   assert_eq!(h.server.peer_goaway(), Some(0));
   assert!(!h.server.is_terminal());
+}
+
+// ── GOAWAY's interactions with stream IDs, the rings and the event queue ───────────
+
+#[test]
+fn server_sends_no_goaway_once_request_stream_ids_are_spent() {
+  // A request accepted on the last client-initiated bidirectional stream ID, 2^62-4,
+  // leaves no larger one for a GOAWAY to carry. Saturating onto that same ID would
+  // tell the client a request the server processed was rejected, inviting a retry of
+  // a request that may have run. RFC 9114 §5.2 lets the server send none instead: the
+  // client can open no further request.
+  let last = crate::varint::MAX - 3;
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  s.provide_stream(StreamRole::Request, StreamId::new(last));
+  assert_eq!(s.goaway(), Ok(None), "no ID above the last request stream");
+  assert!(s.poll_transmit().is_none(), "and no GOAWAY frame");
+  assert_eq!(s.goaway(), Ok(None), "the same on a repeat");
+  // An id past the QUIC range spends them too.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  s.provide_stream(StreamRole::Request, StreamId::new(u64::MAX));
+  assert_eq!(s.goaway(), Ok(None));
+  // One request stream before the last: the last is still free, so it is the bound.
+  let mut s = Connection::<Server, General>::new();
+  let control = start_and_open_setup(&mut s, 7);
+  s.provide_stream(StreamRole::Request, StreamId::new(last - 4));
+  assert_eq!(s.goaway(), Ok(Some(last)));
+  let t = s.poll_transmit().expect("the GOAWAY");
+  assert_eq!(t.kind(), StreamKind::Existing(control));
+}
+
+#[test]
+fn a_pending_goaway_goes_out_once_purged_slots_free_the_ring() {
+  // The ring is full of one accepted stream's response, so `goaway()` defers its
+  // frame; the stream is then reset, which purges every slot. Those slots still count
+  // until the head passes them, so the retry must reclaim them first: otherwise it
+  // finds no room, the poll after it empties the ring, and `poll_transmit` reports
+  // nothing to send while the GOAWAY is ready.
+  let mut s = Connection::<Server, General>::new();
+  let control = start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  let id = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, id);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = s.handle_stream(id, &get, &mut sc).expect("request HEADERS");
+    while frames.next().expect("request frame").is_some() {}
+  }
+  s.send_response(id, &RESPONSE[..], true)
+    .expect("final response");
+  while s
+    .send_data_on(id, bytes::Bytes::from_static(b"body"))
+    .is_ok()
+  {}
+  assert_eq!(
+    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
+    Err(Error::WouldBlock),
+    "the ring is full"
+  );
+  assert_eq!(s.goaway(), Ok(Some(4)), "deferred: no room for the frame");
+  s.reset_stream(id, 0x010c);
+  let first = s.poll_transmit().map(|t| t.kind());
+  assert_eq!(first, Some(StreamKind::ResetStream { id, code: 0x010c }));
+  let next = s.poll_transmit().map(|t| (t.kind(), t.bytes().to_vec()));
+  assert_eq!(
+    next,
+    Some((StreamKind::Existing(control), std::vec![0x07, 0x01, 0x04])),
+    "the GOAWAY, not an idle ring"
+  );
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn rejected_streams_leave_no_tombstones() {
+  // Each rejected stream's FIN arrives before its abort is polled. A per-stream
+  // tombstone would be cleared by that FIN and recreated by the next reconcile, with
+  // nothing left to clear it, so the set would grow by one per rejection. The fixed
+  // GOAWAY cutoff recognises rejected streams without one.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  s.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  drain_transmits(&mut s);
+  for n in 1..=6u64 {
+    let id = StreamId::new(4 * n);
+    s.provide_stream(StreamRole::Request, id);
+    s.handle_stream_fin(id);
+    drain_transmits(&mut s);
+  }
+  assert_eq!(
+    s.reset_tombstone_count(),
+    0,
+    "no tombstone outlives its stream"
+  );
+  assert!(!s.is_failed());
+  // Late bytes on a rejected stream are still absorbed. These would read as a second
+  // control stream — an H3_STREAM_CREATION_ERROR — if misrouted as a new uni stream.
+  let mut sc = [0u8; 64];
+  {
+    let mut frames = s
+      .handle_stream(StreamId::new(4), &[0x00, 0x04, 0x00], &mut sc)
+      .expect("absorbed");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  s.handle_stream_reset(StreamId::new(4), 0x010c);
+  assert!(!s.is_failed(), "nothing on a rejected stream is misrouted");
+  assert_eq!(s.poll_event(), None);
+}
+
+#[test]
+fn a_required_reset_displaces_a_best_effort_rejection() {
+  // Four rejections after the GOAWAY fill the reset channel with best-effort aborts.
+  // A required reset of an accepted stream must still go out: it takes one of their
+  // places instead of failing the connection with H3_EXCESSIVE_LOAD.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  let accepted = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, accepted);
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  drain_transmits(&mut s);
+  for n in 1..=4u64 {
+    s.provide_stream(StreamRole::Request, StreamId::new(4 * n));
+  }
+  s.reset_stream(accepted, 0x010c);
+  assert!(!s.is_failed(), "a required reset is not excessive load");
+  let mut resets = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    if let StreamKind::ResetStream { id, code } = t.kind() {
+      resets.push((id.get(), code));
+    }
+  }
+  assert!(
+    resets.contains(&(0, 0x010c)),
+    "the required reset goes out: {resets:?}"
+  );
+  assert_eq!(resets.len(), 4, "in one rejection's place: {resets:?}");
+}
+
+#[test]
+fn goaway_notice_and_lifecycle_events_never_displace_each_other() {
+  // A caller-sized event queue of ONE slot. The GOAWAY notice is kept apart from it:
+  // `Established` filling the slot cannot lose the notice, and an undelivered notice
+  // cannot take the slot a later `PeerClosed` needs.
+  let mut request_headers = [0u8; HDR_CAP];
+  let mut control_payload = [0u8; CTRL_CAP];
+  let mut tx_bytes = [0u8; TX_BYTES_CAP];
+  let mut event_slots = [None; 1];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut c = BorrowedConnection::<Client>::with_buffers(
+    &mut request_headers[..],
+    &mut control_payload[..],
+    &mut tx_bytes[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+  );
+  c.start().expect("start");
+  while c.poll_transmit().is_some() {}
+  let control = StreamId::new(3);
+  let settings = peer_control_settings(&[0x08, 0x01]);
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = c
+      .handle_stream(control, &settings, &mut sc)
+      .expect("peer SETTINGS");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  while c.poll_transmit().is_some() {}
+  let tunnel = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, tunnel);
+  let response = request_headers_frame(&RESPONSE[..]);
+  {
+    let mut frames = c
+      .handle_stream(tunnel, &response, &mut sc)
+      .expect("response");
+    while frames.next().expect("response frame").is_some() {}
+  }
+  // `Established` fills the one slot, and a GOAWAY arrives before it is polled.
+  let goaway = goaway_frame(4);
+  {
+    let mut frames = c.handle_stream(control, &goaway, &mut sc).expect("GOAWAY");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  assert_eq!(c.poll_event(), Some(Event::Established));
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::GoAway(4)),
+    "not lost behind Established"
+  );
+  assert_eq!(c.poll_event(), None);
+  // A lower GOAWAY, left unpolled, then the peer's clean FIN on the tunnel.
+  let lower = goaway_frame(0);
+  {
+    let mut frames = c.handle_stream(control, &lower, &mut sc).expect("GOAWAY");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  c.handle_stream_fin(tunnel);
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::PeerClosed),
+    "not blocked by the pending notice"
+  );
+  assert_eq!(c.poll_event(), Some(Event::GoAway(0)));
+  assert_eq!(c.poll_event(), None);
+}
+
+#[test]
+fn goaway_after_a_close_before_start_is_closed() {
+  // Closed before `start`, the connection never opens its control stream — `start`
+  // refuses once `Closing` — so a GOAWAY could never be sent: it is refused rather
+  // than promised.
+  let mut c = Connection::<Client>::new();
+  c.close();
+  assert_eq!(c.goaway(), Err(Error::Closed));
+  assert_eq!(c.start(), Err(Error::Closed));
+  // Closed after `start`, the control stream exists, so the GOAWAY is still allowed.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  c.close();
+  assert_eq!(c.goaway(), Ok(Some(0)));
+}
+
+#[test]
+fn a_rejected_request_is_aborted_in_both_directions() {
+  // RFC 9114 §4.1.1: a cancelled request is ended in every direction still open, so a
+  // rejected request that may still be sending its body gets STOP_SENDING after the
+  // RESET_STREAM, both H3_REQUEST_REJECTED.
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
+  s.provide_stream(StreamRole::Request, StreamId::new(0));
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  drain_transmits(&mut s);
+  let rejected = StreamId::new(8);
+  s.provide_stream(StreamRole::Request, rejected);
+  let code = H3Error::RequestRejected.code();
+  let first = s.poll_transmit().map(|t| t.kind());
+  let second = s.poll_transmit().map(|t| t.kind());
+  assert_eq!(first, Some(StreamKind::ResetStream { id: rejected, code }));
+  assert_eq!(second, Some(StreamKind::StopSending { id: rejected, code }));
+  assert!(s.poll_transmit().is_none());
 }

@@ -110,6 +110,26 @@ pub enum StreamKind {
     /// [`H3Error`]: crate::error::H3Error
     code: u64,
   },
+  /// Abort READING the request stream `id`: ask the peer to stop sending with QUIC
+  /// `STOP_SENDING` carrying application error `code` — NOT "write bytes". Like
+  /// [`ResetStream`](Self::ResetStream) it has empty [`bytes`](Transmit::bytes) and a
+  /// `false` [`fin`](Transmit::fin); the driver issues `stop_sending(id, code)` (for
+  /// example quinn's `RecvStream::stop`) instead of `write`. Emitted right after the
+  /// `ResetStream` for a request stream a server rejects after its GOAWAY, with
+  /// [`H3Error`](crate::error::H3Error)`::RequestRejected`, so both directions of the
+  /// unprocessed request are aborted (RFC 9114 §4.1.1) — a request still sending its
+  /// body is told to stop rather than only left unanswered.
+  // Struct-like, so skipped by `Unwrap` / `TryUnwrap` for the reason `ResetStream` is.
+  #[unwrap(ignore)]
+  #[try_unwrap(ignore)]
+  StopSending {
+    /// The request stream whose receiving half to abort.
+    id: StreamId,
+    /// The QUIC application error code to stop it with (an [`H3Error`] code).
+    ///
+    /// [`H3Error`]: crate::error::H3Error
+    code: u64,
+  },
 }
 
 /// Bytes the driver must write on a stream, as an ordered vector of slices (so a
@@ -122,8 +142,9 @@ pub enum StreamKind {
 /// **vectored**: segment 0 is the DATA frame header (type + length varints) and
 /// segment 1 is the body, so the body slice points straight at the held buffer
 /// (zero-copy) — write the two in order with a vectored `writev`. A
-/// [`StreamKind::ResetStream`] transmit carries no slices (an abort: the driver
-/// issues `reset_stream(id, code)` instead of writing).
+/// [`StreamKind::ResetStream`] or [`StreamKind::StopSending`] transmit carries no
+/// slices (an abort: the driver issues `reset_stream(id, code)` or
+/// `stop_sending(id, code)` instead of writing).
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Transmit<'a> {
   kind: StreamKind,
@@ -253,10 +274,14 @@ pub enum Event {
   ///   server push, so the server has nothing to stop and only reports it.
   ///
   /// Raised for the first GOAWAY and for each that lowers the identifier; a repeat of
-  /// the current one raises nothing. At most one is queued at a time: a lower
-  /// identifier that arrives before the driver polled the last one replaces it in
-  /// place, so a peer cannot fill the queue with them. `Connection::peer_goaway` holds
-  /// the current identifier.
+  /// the current one raises nothing. It is held apart from the queue of the other
+  /// events, so it never takes their slots nor waits on them: `Connection::poll_event`
+  /// delivers it once the queued events are out, carrying the lowest identifier by
+  /// then, and never after a terminal `ConnError`. `Connection::peer_goaway` holds the
+  /// current identifier.
+  // No `Unwrap` accessor: the crate's API is panic-free, so only the fallible
+  // `try_unwrap_go_away*` forms exist for it.
+  #[unwrap(ignore)]
   GoAway(u64),
   /// A terminal connection-level HTTP/3 error; the driver closes the connection.
   ConnError(crate::error::H3Error),

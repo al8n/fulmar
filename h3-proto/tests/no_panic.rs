@@ -477,11 +477,11 @@ fn connection_goaway_send_runs_clean() {
     black_box(StreamRole::ControlOut),
     black_box(StreamId::new(3)),
   );
-  // GOAWAY above request 0; then request 8 arrives at or above it and is rejected,
-  // and the repeated GOAWAY sends nothing new.
+  // GOAWAY above request 0; then request 8 arrives at or above it and is rejected
+  // (RESET_STREAM then STOP_SENDING), and the repeated GOAWAY sends nothing new.
   assert!(goaway_send_step(black_box(&mut conn), black_box(0)));
   assert!(goaway_send_step(black_box(&mut conn), black_box(8)));
-  // A request id past the QUIC range saturates the identifier instead of overflowing.
+  // A request id past the QUIC range leaves no ID to carry: no GOAWAY, no overflow.
   let mut far = Connection::<h3_proto::Server>::new();
   assert!(black_box(far.start()).is_ok());
   far.provide_stream(

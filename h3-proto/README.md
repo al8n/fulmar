@@ -247,9 +247,11 @@ role-aware policy (RFC 9114 §7.2):
   identifier that is not a client-initiated bidirectional stream ID, and either
   role rejects one larger than the last (`H3_ID_ERROR`). The identifier surfaces as
   `Event::GoAway` and `peer_goaway()`, and a client opens no new request
-  afterwards (`Error::GoingAway`). `goaway()` sends our own: a server's carries
-  the stream ID just above every request it accepted, and later requests at or
-  above it are reset with `H3_REQUEST_REJECTED`; a client's carries push ID 0.
+  afterwards (`Error::GoingAway`); a CONNECT request it queued but never handed
+  to the driver is withdrawn. `goaway()` sends our own: a server's carries the
+  stream ID just above every request it accepted, and later requests at or above
+  it get `RESET_STREAM` and `STOP_SENDING` with `H3_REQUEST_REJECTED` (none is
+  sent once a request used the last stream ID); a client's carries push ID 0.
 - GREASE / unknown extension frames → skipped (RFC 9114 §9).
 
 The peer's SETTINGS payload is buffered into a no-alloc bound (`CTRL_CAP` = 1024

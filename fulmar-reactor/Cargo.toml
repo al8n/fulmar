@@ -14,10 +14,11 @@ categories = ["network-programming", "asynchronous", "web-programming::websocket
 default = ["tokio"]
 tokio = ["agnostic-net/tokio", "agnostic-lite/tokio"]
 smol = ["agnostic-net/smol", "agnostic-lite/smol"]
-# `wss://`. Each TLS feature names rustls's crypto provider; `tls` is the ring
-# alias. With both providers on and no process default installed, the default
-# connector uses aws-lc-rs.
-tls = ["tls-ring"]
+# `wss://`. Each TLS feature names rustls's crypto provider: `tls` is the
+# aws-lc-rs alias, and `tls-ring` serves builds that cannot compile aws-lc. With
+# both providers on and no process default installed, the default connector
+# uses aws-lc-rs.
+tls = ["tls-aws-lc-rs"]
 tls-ring = [
   "dep:futures-rustls",
   "dep:rustls",

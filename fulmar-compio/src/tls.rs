@@ -91,7 +91,7 @@ fn compiled_provider() -> CryptoProvider {
 /// rustls 0.23.48 deprecates this constructor because ring offers no
 /// post-quantum key exchange. `tls-ring` asks for ring by name, so the
 /// deprecation is allowed here; a build that wants post-quantum key exchange
-/// turns on `tls-aws-lc-rs`, which takes precedence.
+/// turns on `tls-aws-lc-rs` (or `tls`, its alias), which takes precedence.
 #[cfg(not(feature = "tls-aws-lc-rs"))]
 #[allow(deprecated)]
 fn compiled_provider() -> CryptoProvider {

@@ -37,7 +37,8 @@ pub use websocket_proto::{Negotiated, connection::Closed, frame::CloseCode, mess
 /// says: on by default.
 ///
 /// `wss://` needs a TLS feature, and the feature names rustls's crypto
-/// provider: `tls-ring`, `tls-aws-lc-rs`, or `tls`, an alias of `tls-ring`.
+/// provider: `tls-aws-lc-rs`, `tls` (an alias of `tls-aws-lc-rs`), or
+/// `tls-ring` for builds that cannot compile aws-lc.
 /// The default trust anchors are the webpki (Mozilla) roots — the platform
 /// certificate store is **not** consulted, so corporate or custom CAs need a
 /// caller-built connector via `ClientOptions::with_tls_connector`.

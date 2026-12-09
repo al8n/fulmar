@@ -12,12 +12,13 @@ categories = ["network-programming", "asynchronous", "web-programming::websocket
 
 [features]
 default = []
-# `wss://`. Each TLS feature names rustls's crypto provider; `tls` is the ring
-# alias. With both providers on and no process default installed, the default
-# connector uses aws-lc-rs.
+# `wss://`. Each TLS feature names rustls's crypto provider: `tls` is the
+# aws-lc-rs alias, and `tls-ring` serves builds that cannot compile aws-lc. With
+# both providers on and no process default installed, the default connector
+# uses aws-lc-rs.
 # compio-tls has no aws-lc-rs feature: `tls-aws-lc-rs` reaches its rustls
 # through this crate's own, which feature unification makes the same one.
-tls = ["tls-ring"]
+tls = ["tls-aws-lc-rs"]
 tls-ring = [
   "dep:compio-tls",
   "dep:rustls",

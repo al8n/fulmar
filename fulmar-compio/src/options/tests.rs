@@ -128,3 +128,18 @@ fn a_tls_connector_reads_as_a_flag() {
   let options = ClientOptions::new().with_tls_connector(connector);
   assert!(format!("{options:?}").contains("tls: true"), "{options:?}");
 }
+
+// `TCP_NODELAY` is on unless the caller turns it off, through `new` and
+// `Default` alike, and `with_nodelay` keeps whichever choice came last.
+#[test]
+fn nodelay_is_on_by_default_and_with_nodelay_keeps_the_choice() {
+  assert!(ClientOptions::new().nodelay());
+  assert!(ClientOptions::default().nodelay());
+  assert!(!ClientOptions::new().with_nodelay(false).nodelay());
+  assert!(
+    ClientOptions::new()
+      .with_nodelay(false)
+      .with_nodelay(true)
+      .nodelay()
+  );
+}

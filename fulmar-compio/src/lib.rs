@@ -24,6 +24,9 @@ pub type ClientWebSocket = WebSocket<ClientRole, MaybeTls>;
 /// Connects to a `ws://` or `wss://` URL and completes the opening
 /// handshake.
 ///
+/// The dialed socket gets `TCP_NODELAY` as [`ClientOptions::with_nodelay`]
+/// says: on by default.
+///
 /// `wss://` needs a TLS feature, and the feature names rustls's crypto
 /// provider: `tls-ring`, `tls-aws-lc-rs`, or `tls`, an alias of `tls-ring`.
 /// The default trust anchors are the webpki (Mozilla) roots — the platform
@@ -59,6 +62,14 @@ pub async fn connect(
   }
   fulmar_trace::debug!(url, "connecting");
   let tcp = compio_net::TcpStream::connect((parsed.host_for_dial(), parsed.port)).await?;
+  // Best effort: a socket that keeps Nagle's algorithm is slower, not broken.
+  if let Err(error) = tcp.set_nodelay(options.nodelay) {
+    fulmar_trace::warn!(
+      error = %error,
+      nodelay = options.nodelay,
+      "could not set TCP_NODELAY; the socket keeps the system default"
+    );
+  }
   let stream = if parsed.tls {
     #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     {
@@ -80,6 +91,10 @@ pub async fn connect(
 
 /// Completes the client handshake over a caller-provided transport (custom
 /// dialers, proxies, pre-wrapped TLS) — see [`IntoDuplex`].
+///
+/// The transport is used as given: its socket options, `TCP_NODELAY` among
+/// them, are the caller's to set. [`ClientOptions::with_nodelay`] applies only
+/// to the socket [`connect`] dials.
 pub async fn client<S: IntoDuplex>(
   stream: S,
   host: &str,

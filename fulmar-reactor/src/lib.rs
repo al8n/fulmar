@@ -33,6 +33,9 @@ pub use websocket_proto::{Negotiated, connection::Closed, frame::CloseCode, mess
 /// handshake, dialing and timing over the runtime `N`. Prefer the
 /// runtime-specific `tokio::connect` / `smol::connect` wrappers.
 ///
+/// The dialed socket gets `TCP_NODELAY` as [`ClientOptions::with_nodelay`]
+/// says: on by default.
+///
 /// `wss://` needs a TLS feature, and the feature names rustls's crypto
 /// provider: `tls-ring`, `tls-aws-lc-rs`, or `tls`, an alias of `tls-ring`.
 /// The default trust anchors are the webpki (Mozilla) roots — the platform
@@ -75,6 +78,14 @@ pub async fn connect<N: Net>(
   }
   fulmar_trace::debug!(url, "connecting");
   let tcp = N::TcpStream::connect((parsed.host_for_dial(), parsed.port)).await?;
+  // Best effort: a socket that keeps Nagle's algorithm is slower, not broken.
+  if let Err(error) = tcp.set_nodelay(options.nodelay) {
+    fulmar_trace::warn!(
+      error = %error,
+      nodelay = options.nodelay,
+      "could not set TCP_NODELAY; the socket keeps the system default"
+    );
+  }
   let stream = if parsed.tls {
     #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
     {
@@ -96,6 +107,10 @@ pub async fn connect<N: Net>(
 
 /// Completes the client handshake over a caller-provided stream (custom
 /// dialers, proxies, pre-wrapped TLS); `R` supplies the timers.
+///
+/// The stream is used as given: its socket options, `TCP_NODELAY` among them,
+/// are the caller's to set. [`ClientOptions::with_nodelay`] applies only to
+/// the socket [`connect`] dials.
 pub async fn client<R: RuntimeLite, S: Duplex>(
   stream: S,
   host: &str,

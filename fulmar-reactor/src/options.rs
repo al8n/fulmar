@@ -3,7 +3,8 @@
 //!
 //! Parity contract: the library imposes no autonomous liveness, write, or close
 //! deadlines — the caller bounds those with `timeout(..)`, a ping loop, or OS TCP
-//! keepalive. So these options carry only negotiation + sizing knobs.
+//! keepalive. So these options carry only negotiation + sizing knobs, plus the
+//! `TCP_NODELAY` choice for the socket [`connect`](crate::connect) dials.
 
 use smol_str::SmolStr;
 
@@ -13,15 +14,32 @@ use smol_str::SmolStr;
 /// set, the cap, and whether a deflate offer and a TLS connector are set. It
 /// prints no subprotocol name and no header, because the extra headers are the
 /// caller's `Authorization` and `Cookie`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ClientOptions {
   pub(crate) subprotocols: Vec<SmolStr>,
   pub(crate) extra_headers: Vec<(SmolStr, SmolStr)>,
   pub(crate) max_message_size: Option<usize>,
+  pub(crate) nodelay: bool,
   #[cfg(feature = "deflate")]
   pub(crate) deflate: Option<websocket_proto::negotiation::DeflateOffer>,
   #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
   pub(crate) tls: Option<futures_rustls::TlsConnector>,
+}
+
+impl Default for ClientOptions {
+  /// Every knob at its default: `TCP_NODELAY` on, everything else unset.
+  fn default() -> Self {
+    Self {
+      subprotocols: Vec::new(),
+      extra_headers: Vec::new(),
+      max_message_size: None,
+      nodelay: true,
+      #[cfg(feature = "deflate")]
+      deflate: None,
+      #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc-rs"))]
+      tls: None,
+    }
+  }
 }
 
 impl core::fmt::Debug for ClientOptions {
@@ -42,7 +60,8 @@ impl core::fmt::Debug for ClientOptions {
 }
 
 impl ClientOptions {
-  /// Options with every knob at its default (no subprotocols, no extras, 64 MiB cap).
+  /// Options with every knob at its default (no subprotocols, no extras,
+  /// 64 MiB cap, `TCP_NODELAY` on).
   pub fn new() -> Self {
     Self::default()
   }
@@ -71,6 +90,31 @@ impl ClientOptions {
   pub fn with_max_message_size(mut self, max: usize) -> Self {
     self.max_message_size = Some(max);
     self
+  }
+
+  /// Whether [`connect`](crate::connect) sets `TCP_NODELAY` on the socket it
+  /// dials; on by default.
+  ///
+  /// On, each write goes to the wire as soon as it is made. Off keeps Nagle's
+  /// algorithm, which holds a small write back while an earlier segment is
+  /// unacknowledged; against a peer's delayed ACK that stalls a small frame
+  /// for tens to hundreds of milliseconds.
+  ///
+  /// Best effort: a socket that refuses the option is reported as a warning
+  /// (under the `tracing` feature) and the connection goes on, because a
+  /// slower socket is not a failed connection. A stream the caller dials and
+  /// hands to [`client`](crate::client) is the caller's to configure; this
+  /// option does not touch it.
+  #[must_use]
+  pub fn with_nodelay(mut self, nodelay: bool) -> Self {
+    self.nodelay = nodelay;
+    self
+  }
+
+  /// Whether [`connect`](crate::connect) sets `TCP_NODELAY` on the socket it
+  /// dials; `true` unless [`with_nodelay`](Self::with_nodelay) turned it off.
+  pub fn nodelay(&self) -> bool {
+    self.nodelay
   }
 
   /// Offer permessage-deflate.

@@ -166,6 +166,14 @@ jobs:
         env:
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
         run: cargo doc --workspace --all-features --no-deps
+      # The default-feature twin of the step above. A link or a `doc_cfg`
+      # attribute that is sound only with every feature on would pass that step
+      # and break what a default build of the docs shows. `--cfg docsrs` needs
+      # nightly for `doc_cfg`, which is why this lives in this job.
+      - name: cargo doc with docsrs cfg, default features
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -Dwarnings
+        run: cargo doc --workspace --no-deps
       # --require-all makes a SKIPPED check a failure. Without it, the
       # nightly-only doc-continuity check would vanish silently the day this
       # job is edited, and a green run would not say so.

@@ -9,3 +9,4 @@
 # has the rules.
 fearless_simd
 memchr
+memspan

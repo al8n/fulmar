@@ -511,6 +511,7 @@ pub(super) const TE_FIELD_NEEDS_TE_OPTION: &str = "a TE field is sent with Conne
 pub(super) const TE_TRAILERS_STANDS_ALONE: &str =
   "a TE trailers member takes no parameter or weight";
 
+// gate-exempt: mode = fast — a counterexample the TE parameter production does not admit from a sender, not RFC 9110 grammar
 /// RFC 9110 §5.6.3: "A sender MUST NOT generate BWS in messages." §10.1.4
 /// writes `BWS` on both sides of a `transfer-parameter`'s `=`, so a sender
 /// writes whitespace on neither: `mode = fast`, `mode= fast` and `mode =fast`

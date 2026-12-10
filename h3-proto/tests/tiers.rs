@@ -1750,6 +1750,113 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     );
     assert!(client.poll_transmit().is_none());
   }
+
+  // Bare 6-slot General client: 4 unseeded streams fill `PendingResets`, then the 5th
+  // peer reset hits `s0` (which owns `req_seed`) and parks `s0` in `CancelPending`.
+  // `req_seed` must return immediately so a new request `s20` opened BEFORE draining
+  // `poll_transmit` receives the supplied HEADERS buffer and decodes 200 OK cleanly,
+  // while `poll_transmit` drains all 5 `RESET_STREAM(RequestCancelled)` aborts + `s20`.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 6] = [
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+    ];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let get: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      (":authority", "example.com"),
+    ];
+    let ids = [
+      StreamId::new(0),
+      StreamId::new(4),
+      StreamId::new(8),
+      StreamId::new(12),
+      StreamId::new(16),
+    ];
+    for id in ids {
+      client.open_request(id, get).expect("open");
+      while client.poll_transmit().is_some() {}
+    }
+    // Reset the 4 unseeded streams first, then `s0` (holds `req_seed`).
+    for id in [ids[1], ids[2], ids[3], ids[4], ids[0]] {
+      client.handle_stream_reset(id, H3Error::RequestRejected.code());
+    }
+    // Duplicate reset / FIN / send on `CancelPending` `s0` must stay closed/inert.
+    client.handle_stream_reset(ids[0], H3Error::RequestRejected.code());
+    client.handle_stream_fin(ids[0]);
+    assert_eq!(
+      client.send_data_on(ids[0], &b"late"[..]),
+      Err(Error::Closed)
+    );
+    assert_eq!(client.finish(ids[0]), Err(Error::Closed));
+    // Open `s20` BEFORE draining `poll_transmit`: it must acquire the recycled `req_seed`.
+    let s20 = StreamId::new(20);
+    client.open_request(s20, get).expect("open s20");
+    // Feed a 200 OK HEADERS frame (type 1, length 3, RIC 0, delta base 0, static index 25).
+    let ok_headers: &[u8] = &[0x01, 0x03, 0x00, 0x00, 0xd9];
+    {
+      let mut frames = client
+        .handle_stream(s20, ok_headers, &mut scratch)
+        .expect("s20 frames");
+      assert!(
+        matches!(
+          frames.next(),
+          Ok(Some(h3_proto::Frame::Response { interim: false, .. }))
+        ),
+        "s20 must decode response HEADERS using recycled req_seed"
+      );
+      assert!(matches!(frames.next(), Ok(None)));
+    }
+    let mut reset_mask = 0u8;
+    let mut s20_headers_seen = false;
+    while let Some(t) = client.poll_transmit() {
+      match t.kind() {
+        StreamKind::ResetStream { id, code } => {
+          assert_eq!(code, H3Error::RequestCancelled.code());
+          let bit = match id.get() {
+            0 => 1 << 0,
+            4 => 1 << 1,
+            8 => 1 << 2,
+            12 => 1 << 3,
+            16 => 1 << 4,
+            other => panic!("unexpected reset stream {other}"),
+          };
+          assert_eq!(reset_mask & bit, 0, "duplicate reset for {}", id.get());
+          reset_mask |= bit;
+        }
+        StreamKind::Existing(id) if id == s20 => s20_headers_seen = true,
+        other => panic!("unexpected transmit: {other:?}"),
+      }
+    }
+    assert_eq!(reset_mask, 0b1_1111, "all 5 resets must emit");
+    assert!(s20_headers_seen, "s20 HEADERS must transmit");
+    assert_eq!(client.poll_event(), None);
+  }
 }
 
 #[test]

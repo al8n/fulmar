@@ -12611,22 +12611,28 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     !c.is_failed(),
     "burst of > RESET_CAP peer resets must not fail closed"
   );
-  // Overflow stream (`CancelPending`) reads as closed/inert until polled.
+  // Overflow stream is already removed from `streams` on the heap tier and fenced in
+  // `pending_resets` until `poll_transmit` drains its reset.
   let overflow = rejected_ids[5];
+  for id in rejected_ids {
+    assert!(
+      c.stream_is_gone(id),
+      "stream {} freed immediately",
+      id.get()
+    );
+  }
   assert_eq!(
     c.send_data_on(overflow, bytes::Bytes::from_static(b"late")),
     Err(Error::Closed)
   );
   assert_eq!(c.finish(overflow), Err(Error::Closed));
-  c.reset_stream(overflow, H3Error::InternalError.code());
+  assert_eq!(
+    c.open_request(overflow, &GET_REQUEST[..]),
+    Err(Error::Protocol(H3Error::StreamCreation)),
+    "overflow id stays fenced against reuse until its reset drains"
+  );
+  c.reset_stream(overflow, H3Error::ExcessiveLoad.code());
   c.handle_stream_fin(overflow);
-  let mut scratch = [0u8; 64];
-  {
-    let mut frames = c
-      .handle_stream(overflow, &[0x00, 0x04, 0x00], &mut scratch)
-      .expect("absorbed");
-    assert!(frames.next().expect("empty").is_none());
-  }
   let mut reset_out = Vec::new();
   let mut sibling_seen = false;
   while let Some(t) = c.poll_transmit() {
@@ -12648,6 +12654,228 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   assert!(!c.stream_is_gone(s0));
   assert_eq!(c.reset_tombstone_count(), 0);
   assert!(!c.is_failed());
+
+  // Case 5: zero-byte FIN polled and completed via `consume_transmit(0)` before a peer
+  // reset arrives (no intervening `poll_transmit`) must NOT emit a spurious
+  // `RESET_STREAM(H3_REQUEST_CANCELLED)`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.finish(s4).expect("finish s4");
+  {
+    let t = c.poll_transmit().expect("FIN offered");
+    assert_eq!(t.kind(), StreamKind::Existing(s4));
+    assert!(t.fin() && t.is_empty());
+  }
+  c.consume_transmit(0);
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert_eq!(c.reset_tombstone_count(), 0);
+  assert!(
+    c.poll_transmit().is_none(),
+    "explicitly completed held FIN must not schedule RESET_STREAM"
+  );
+
+  // Completed DATA at ring front followed by an unpolled FIN STILL cancels the upload.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.send_data_on(s4, bytes::Bytes::from_static(b"body"))
+    .expect("queue body");
+  c.finish(s4).expect("queue fin");
+  let data_len = {
+    let t = c.poll_transmit().expect("DATA offered");
+    assert_eq!(t.kind(), StreamKind::Existing(s4));
+    assert!(!t.fin());
+    t.len()
+  };
+  c.consume_transmit(data_len);
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert_eq!(c.reset_tombstone_count(), 0);
+}
+
+#[test]
+fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_response() {
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = [0u8; 512];
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+
+  // Case A: client stops upload with `H3_NO_ERROR` (0x0100) while response DATA is
+  // partially written and FIN is queued -> preserve remaining DATA and FIN (no reset).
+  let mut s = general_server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, s0);
+  {
+    let mut frames = s.handle_stream(s0, &get, &mut scratch).expect("frames");
+    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+  }
+  s.send_response(s0, &RESPONSE[..], true)
+    .expect("send response");
+  s.send_data_on(s0, bytes::Bytes::from_static(b"early-response"))
+    .expect("queue data");
+  s.finish(s0).expect("queue fin");
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(s0))
+  );
+  let data_len = {
+    let t = s.poll_transmit().expect("DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert!(!t.fin());
+    t.len()
+  };
+  s.consume_transmit(2);
+  s.handle_stream_reset(s0, 0x0100);
+  assert!(
+    s.stream_is_gone(s0),
+    "Closed response retires on H3_NO_ERROR"
+  );
+  assert_eq!(s.reset_tombstone_count(), 0);
+  {
+    let t = s.poll_transmit().expect("remaining response DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert_eq!(t.len(), data_len - 2);
+    assert!(!t.fin());
+  }
+  {
+    let t = s.poll_transmit().expect("queued response FIN");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert!(t.fin() && t.is_empty());
+  }
+  assert!(s.poll_transmit().is_none());
+
+  // Case B: client stops upload with `H3_NO_ERROR` before `finish(s0)` -> retain entry
+  // so server can finish sending response body and FIN cleanly.
+  let mut s = general_server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, s0);
+  {
+    let mut frames = s.handle_stream(s0, &get, &mut scratch).expect("frames");
+    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+  }
+  s.send_response(s0, &RESPONSE[..], true)
+    .expect("send response");
+  assert_eq!(drain_transmits(&mut s), 1);
+  s.handle_stream_reset(s0, 0x0100);
+  assert!(
+    !s.stream_is_gone(s0),
+    "entry retained while response half is open"
+  );
+  s.handle_stream_fin(s0);
+  s.send_data_on(s0, bytes::Bytes::from_static(b"tail"))
+    .expect("response body still allowed");
+  s.finish(s0).expect("finish allowed and retires stream");
+  assert!(s.stream_is_gone(s0));
+  assert_eq!(s.reset_tombstone_count(), 0);
+  {
+    let t = s.poll_transmit().expect("tail DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert!(!t.fin());
+  }
+  {
+    let t = s.poll_transmit().expect("response FIN");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+    assert!(t.fin() && t.is_empty());
+  }
+  assert!(s.poll_transmit().is_none());
+
+  // Case C: client aborts with `H3_REQUEST_CANCELLED` while response DATA is partially
+  // written and FIN is queued -> purge remaining DATA+FIN and emit response-side
+  // `RESET_STREAM(H3_REQUEST_CANCELLED)` without blocking sibling stream `s0`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  for id in [s0, s4] {
+    s.provide_stream(StreamRole::Request, id);
+    let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
+    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    s.send_response(id, &RESPONSE[..], true)
+      .expect("send response");
+  }
+  assert_eq!(drain_transmits(&mut s), 2);
+  s.send_data_on(s4, bytes::Bytes::from_static(b"aborted-response"))
+    .expect("queue s4 data");
+  s.finish(s4).expect("queue s4 fin");
+  s.send_data_on(s0, bytes::Bytes::from_static(b"sibling-response"))
+    .expect("queue s0 data");
+  {
+    let t = s.poll_transmit().expect("s4 DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(s4));
+  }
+  s.consume_transmit(2);
+  s.handle_stream_reset(s4, H3Error::RequestCancelled.code());
+  assert!(s.stream_is_gone(s4));
+  assert!(!s.stream_is_gone(s0));
+  assert_eq!(s.reset_tombstone_count(), 0);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(s0))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  // Case D: burst of > RESET_CAP client aborts before `poll_transmit` emits every
+  // response-side reset without failing the connection or delaying sibling `s0`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  let aborted = [
+    StreamId::new(4),
+    StreamId::new(8),
+    StreamId::new(12),
+    StreamId::new(16),
+    StreamId::new(20),
+    StreamId::new(24),
+  ];
+  for id in core::iter::once(s0).chain(aborted) {
+    s.provide_stream(StreamRole::Request, id);
+    let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
+    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    s.send_response(id, &RESPONSE[..], true)
+      .expect("send response");
+    assert_eq!(drain_transmits(&mut s), 1);
+  }
+  s.send_data_on(aborted[5], bytes::Bytes::from_static(b"aborted-tail"))
+    .expect("queue aborted tail");
+  s.send_data_on(s0, bytes::Bytes::from_static(b"sibling-ok"))
+    .expect("queue sibling");
+  for id in aborted {
+    s.handle_stream_reset(id, H3Error::RequestCancelled.code());
+    assert!(
+      s.stream_is_gone(id),
+      "stream {} freed immediately",
+      id.get()
+    );
+  }
+  assert!(!s.is_failed());
+  assert_eq!(s.reset_tombstone_count(), 0);
+  let mut resets = Vec::new();
+  let mut sibling_seen = false;
+  while let Some(t) = s.poll_transmit() {
+    match t.kind() {
+      StreamKind::ResetStream { id, code } => {
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        resets.push(id);
+      }
+      StreamKind::Existing(id) if id == s0 => sibling_seen = true,
+      other => panic!("unexpected transmit: {other:?}"),
+    }
+  }
+  resets.sort_by_key(|id| id.get());
+  assert_eq!(resets, aborted);
+  assert!(sibling_seen);
+  assert_eq!(s.reset_tombstone_count(), 0);
+  assert!(!s.is_failed());
 }
 
 #[test]

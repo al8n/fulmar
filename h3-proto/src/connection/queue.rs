@@ -731,6 +731,11 @@ struct TxMeta {
   /// `Existing(id)` DATA/FIN so no ordinary same-stream transmit precedes its
   /// `RESET_STREAM`, without moving the ring's positionally-indexed bytes.
   tombstone: bool,
+  /// Non-`None` for the three connection-setup transmits (`ControlOut`, `QpackEncOut`,
+  /// `QpackDecOut`), preserved even after `bind_open_uni` rebinds `kind` from
+  /// `OpenUni(role)` to `Existing(id)` so GOAWAY still waits for `ControlOut` SETTINGS
+  /// to drain.
+  setup_role: Option<StreamRole>,
 }
 
 /// Metadata for one queued transmit slot (bare tier: no refcounted body — the
@@ -743,6 +748,8 @@ struct TxMeta {
   fin: bool,
   /// See the heap-tier [`TxMeta::tombstone`].
   tombstone: bool,
+  /// See the heap-tier [`TxMeta::setup_role`].
+  setup_role: Option<StreamRole>,
 }
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -753,6 +760,7 @@ fn empty_tx_meta() -> TxMeta {
     fin: false,
     body: None,
     tombstone: false,
+    setup_role: None,
   }
 }
 
@@ -763,6 +771,7 @@ const fn empty_tx_meta() -> TxMeta {
     kind: StreamKind::OpenRequest,
     fin: false,
     tombstone: false,
+    setup_role: None,
   }
 }
 
@@ -954,17 +963,18 @@ where
     false
   }
 
-  /// Whether our control-stream setup transmit (`OpenUni(ControlOut)`, carrying the
-  /// stream type byte and leading `SETTINGS` frame) is still live in the ring
-  /// (queued or partially written). GOAWAY waits until it has drained so `SETTINGS`
-  /// is always first on the control stream (RFC 9114 §6.2.1).
-  pub(crate) fn has_open_control(&self) -> bool {
+  /// Whether our control-stream setup transmit (carrying the stream type byte and
+  /// leading `SETTINGS` frame) is still live in the ring (queued or partially written,
+  /// whether still `OpenUni(ControlOut)` or already bound to `Existing(control)`).
+  /// GOAWAY waits until it has drained so `SETTINGS` is always first on the control
+  /// stream (RFC 9114 §6.2.1).
+  pub(crate) fn has_control_setup(&self) -> bool {
     let capacity = self.capacity();
     for offset in 0..self.len.min(capacity) {
       let index = wrap_add(self.head, offset, capacity);
       if let Some(slot) = self.slots.get(index)
         && !slot.tombstone
-        && slot.kind == StreamKind::OpenUni(StreamRole::ControlOut)
+        && slot.setup_role == Some(StreamRole::ControlOut)
       {
         return true;
       }
@@ -972,17 +982,18 @@ where
     false
   }
 
-  /// Whether the next live transmit at the head of the ring is an `OpenUni` setup
-  /// transmit that has not stalled with zero progress (`consume(0)`).
-  pub(crate) fn front_is_unstalled_open_uni(&self) -> bool {
+  /// Whether the next live transmit at the head of the ring is a connection-setup
+  /// transmit (`ControlOut`, `QpackEncOut`, or `QpackDecOut`) that has not stalled
+  /// with zero progress (`consume(0)`).
+  pub(crate) fn front_is_unstalled_setup(&self) -> bool {
     if self.len == 0 {
       return false;
     }
-    let is_open_uni = self
+    let is_setup = self
       .slots
       .get(self.head)
-      .is_some_and(|slot| !slot.tombstone && slot.kind.is_open_uni());
-    if !is_open_uni {
+      .is_some_and(|slot| !slot.tombstone && slot.setup_role.is_some());
+    if !is_setup {
       return false;
     }
     !matches!(self.front, Some(f) if f.consume_seen && f.consumed == 0)
@@ -1087,6 +1098,25 @@ where
   /// [`start`]: crate::connection::Connection::start
   pub(crate) fn has_capacity_mut(&mut self, n: usize) -> bool {
     self.capacity_via_mut().saturating_sub(self.len) >= n
+  }
+
+  /// Rebinds every live [`StreamKind::OpenUni`]`(role)` slot in the ring to
+  /// [`StreamKind::Existing`]`(id)` once the driver registers that outbound
+  /// unidirectional stream via `provide_stream`. Preserves `setup_role` and `front`
+  /// (including any partial-write offset) so retries resume on `Existing(id)` without
+  /// asking the driver to open a duplicate critical stream, and GOAWAY still waits for
+  /// `ControlOut` SETTINGS to finish.
+  pub(crate) fn bind_open_uni(&mut self, role: StreamRole, id: StreamId) {
+    let capacity = self.capacity_via_mut();
+    for offset in 0..self.len.min(capacity) {
+      let index = wrap_add(self.head, offset, capacity);
+      if let Some(slot) = self.slots.get_mut(index)
+        && !slot.tombstone
+        && slot.kind == StreamKind::OpenUni(role)
+      {
+        slot.kind = StreamKind::Existing(id);
+      }
+    }
   }
 
   /// Rebinds every live [`StreamKind::OpenRequest`] slot in the ring to
@@ -1215,6 +1245,10 @@ where
     slot.kind = kind;
     slot.fin = fin;
     slot.tombstone = false;
+    slot.setup_role = match kind {
+      StreamKind::OpenUni(role) => Some(role),
+      _ => None,
+    };
     clear_slot_body(slot);
     self.len = self.len.saturating_add(1);
     Ok(())
@@ -1254,6 +1288,7 @@ where
     slot.kind = kind;
     slot.fin = fin;
     slot.tombstone = false;
+    slot.setup_role = None;
     slot.body = Some(body);
     self.len = self.len.saturating_add(1);
     Ok(())

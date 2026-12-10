@@ -804,16 +804,27 @@ enum RequestRegister {
   Rejected,
 }
 
+/// Whether an HTTP/3 request-stream error is connection-fatal even in [`General`]
+/// mode: frame-placement violations (`H3_FRAME_UNEXPECTED`, RFC 9114 §4.1 /
+/// §7.2.3–§7.2.8), frame-layout / truncation errors (`H3_FRAME_ERROR`, RFC 9114
+/// §7.1), and invalid push IDs (`H3_ID_ERROR`, RFC 9114 §7.2.5 / §8.1).
+const fn is_connection_error(error: H3Error) -> bool {
+  matches!(
+    error,
+    H3Error::FrameUnexpected | H3Error::FrameError | H3Error::IdError
+  )
+}
+
 impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// Routes a request-FSM / validator / placement error by SCOPE — the single
   /// decision point shared by [`Frames::next`] and
   /// [`drain_for_errors`](Self::drain_for_errors) so the two paths cannot drift:
   ///
-  /// - the CONNECT **tunnel** stream (`is_tunnel`), OR a connection-level frame-placement
-  ///   / push-ID violation ([`H3Error::FrameUnexpected`] per RFC 9114 §4.1 / §7.2.3–§7.2.8,
-  ///   [`H3Error::IdError`] per RFC 9114 §7.2.5 / §8.1): the error is connection-fatal in
-  ///   both modes, routed through [`Phase::fail_into`] — phase → `Failed`, `close_pending`
-  ///   cleared, the stale event queue cleared, exactly one terminal `ConnError` recorded.
+  /// - the CONNECT **tunnel** stream (`is_tunnel`), OR a connection-level framing /
+  ///   placement / push-ID violation ([`is_connection_error`]): the error is
+  ///   connection-fatal in both modes, routed through [`Phase::fail_into`] — phase →
+  ///   `Failed`, `close_pending` cleared, the stale event queue cleared, exactly one
+  ///   terminal `ConnError` recorded.
   /// - any other error on a **general** (non-tunnel) request stream: a STREAM error
   ///   (RFC 9114 §4.1.2 — a malformed message / validator violation / premature DATA
   ///   on one request stream). It resets ONLY that stream, leaving the connection and
@@ -829,7 +840,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   where
     EventBuf: AsMut<[Option<Event>]>,
   {
-    if self.is_tunnel || matches!(error, H3Error::FrameUnexpected | H3Error::IdError) {
+    if self.is_tunnel || is_connection_error(error) {
       Phase::fail_into(
         self.phase,
         self.close_pending,
@@ -2793,6 +2804,7 @@ where
     }
     if let Some(slot) = self.roles.get_mut(role.index()) {
       *slot = Some(id);
+      self.tx.bind_open_uni(role, id);
     }
   }
 
@@ -2867,12 +2879,19 @@ where
     };
     let entry = StreamEntry::new(Stream::with_buffer(buf), send);
     if self.streams.insert(id, entry).is_err() {
+      // If a tunnel client already queued / partly wrote an `OpenRequest` for this
+      // stream, bind it to `id` BEFORE enqueueing the capacity reset so `purge_stream`
+      // drops any remaining HEADERS suffix and `poll_transmit` never offers stale
+      // request bytes after `RESET_STREAM`.
+      if Mo::IS_TUNNEL && Ro::IS_CLIENT && self.tunnel_id.is_none() {
+        self.tx.bind_open_request(id);
+      }
       // At store capacity: drop the overflow stream and reset it with
       // `H3_REQUEST_REJECTED` so the peer learns the request was not accepted (and may
       // retry it). The entry was never inserted, so `reset_stream`'s `streams.remove`
       // would no-op — record the abort directly via `enqueue_stream_reset`, which puts it
-      // in the dedicated reset channel (purge is a no-op: an uninserted id has no queued
-      // DATA). `poll_transmit` emits it FIRST and unconditionally — never byte-ring-gated,
+      // in the dedicated reset channel (and purges any bound `OpenRequest` suffix).
+      // `poll_transmit` emits it FIRST and unconditionally — never byte-ring-gated,
       // so it is delivered even under a full ring (RFC 9114 §4.1 — `H3_REQUEST_REJECTED`
       // lets the peer safely retry). NOT connection-fatal; the driver also bounds
       // concurrency via QUIC `MAX_STREAMS`.
@@ -3142,7 +3161,7 @@ where
     EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
   {
-    if Mo::IS_TUNNEL || matches!(error, H3Error::FrameUnexpected | H3Error::IdError) {
+    if Mo::IS_TUNNEL || is_connection_error(error) {
       self.fail(error);
     } else {
       self.reset_stream(id, error.code());
@@ -3205,6 +3224,15 @@ where
         write_type_byte(out, STREAM_TYPE_QPACK_DEC)
       })
       .map_err(map_tx)?;
+    for role in [
+      StreamRole::ControlOut,
+      StreamRole::QpackEncOut,
+      StreamRole::QpackDecOut,
+    ] {
+      if let Some(id) = self.roles.get(role.index()).copied().flatten() {
+        self.tx.bind_open_uni(role, id);
+      }
+    }
     Ok(())
   }
 
@@ -4696,7 +4724,7 @@ where
     }
     let control = self.control_out_id();
     let goaway_ready =
-      control.is_some() && self.goaway_tx.is_pending() && !self.tx.has_open_control();
+      control.is_some() && self.goaway_tx.is_pending() && !self.tx.has_control_setup();
     let ring_ready = self.tx.has_live();
     // Bound consecutive best-effort GOAWAY rejection signals so a steady arrival of
     // late requests cannot starve GOAWAY or writable accepted streams.
@@ -4708,12 +4736,12 @@ where
       return Some(Transmit::new(kind, &[], false));
     }
     // Schedule GOAWAY independently of blocked request streams once our control stream's
-    // leading SETTINGS have drained. Let unstalled setup `OpenUni` transmits finish
-    // first, and if GOAWAY itself stalled with `consume_transmit(0)`, give the byte ring
-    // a turn before retrying GOAWAY.
+    // leading SETTINGS have drained. Let unstalled setup transmits finish first, and if
+    // GOAWAY itself stalled with `consume_transmit(0)`, give the byte ring a turn before
+    // retrying GOAWAY.
     let run_goaway = goaway_ready
       && (!self.goaway_tx.is_stalled() || !ring_ready)
-      && !self.tx.front_is_unstalled_open_uni();
+      && !self.tx.front_is_unstalled_setup();
     if run_goaway && let Some(control) = control {
       self.best_effort_streak = 0;
       self.last_tx = LastTransmit::GoAway;
@@ -4953,9 +4981,12 @@ where
     // so the slot is discarded (never committed) and `request_sent` below is NOT
     // reached — the bytes we validated are exactly the bytes we would have sent.
     let request = OutboundValidator::new(request);
+    let kind = self
+      .tunnel_id
+      .map_or(StreamKind::OpenRequest, StreamKind::Existing);
     self
       .tx
-      .enqueue(StreamKind::OpenRequest, false, |out| {
+      .enqueue(kind, false, |out| {
         let frame_len = write_headers_frame(out, &request, limit)?;
         request.validate(MessageKind::Request)?;
         Ok(frame_len)

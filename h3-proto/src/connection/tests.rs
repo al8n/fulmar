@@ -10796,24 +10796,25 @@ fn flow_controlled_client_request_does_not_delay_goaway() {
 
 #[test]
 fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
-  // Part A: SETTINGS must finish on the control stream before GOAWAY, even when
-  // `OpenUni(ControlOut)` is only partially written.
+  // Part A: after `provide_stream(ControlOut, control)`, a partial SETTINGS write
+  // resumes on `Existing(control)` (never `OpenUni(ControlOut)`) and finishes BEFORE
+  // GOAWAY is scheduled.
   let mut c = Connection::<Client>::new();
   c.start().expect("start");
-  let control = StreamId::new(2);
-  c.provide_stream(StreamRole::ControlOut, control);
-  assert_eq!(c.goaway(), Ok(Some(0)));
   let settings_len = {
     let t = c.poll_transmit().expect("control stream SETTINGS");
     assert_eq!(t.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
     t.len()
   };
+  let control = StreamId::new(2);
+  c.provide_stream(StreamRole::ControlOut, control);
   c.consume_transmit(1);
+  assert_eq!(c.goaway(), Ok(Some(0)));
   {
     let t = c
       .poll_transmit()
-      .expect("SETTINGS remainder finishes before GOAWAY");
-    assert_eq!(t.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
+      .expect("SETTINGS remainder finishes on Existing(control) before GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
     assert_eq!(t.len(), settings_len - 1);
   }
   let mut rest = Vec::new();
@@ -10826,6 +10827,52 @@ fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
       .any(|(k, b)| *k == StreamKind::Existing(control) && b.as_slice() == [0x07, 0x01, 0x00]),
     "GOAWAY follows once SETTINGS completes: {rest:?}"
   );
+
+  // Server sibling + QPACK outbound uni binding: partial SETTINGS and stalled QPACK
+  // setup both resume on their registered `Existing(id)` rather than reopening uni
+  // streams.
+  let mut s = Connection::<Server>::new();
+  s.start().expect("start");
+  let settings_len = {
+    let t = s.poll_transmit().expect("server SETTINGS");
+    assert_eq!(t.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
+    t.len()
+  };
+  let s_ctrl = StreamId::new(3);
+  s.provide_stream(StreamRole::ControlOut, s_ctrl);
+  s.consume_transmit(1);
+  assert_eq!(s.goaway(), Ok(Some(0)));
+  {
+    let t = s
+      .poll_transmit()
+      .expect("server SETTINGS remainder on Existing(control)");
+    assert_eq!(t.kind(), StreamKind::Existing(s_ctrl));
+    assert_eq!(t.len(), settings_len - 1);
+  }
+  let qpack_enc = StreamId::new(7);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenUni(StreamRole::QpackEncOut))
+  );
+  s.provide_stream(StreamRole::QpackEncOut, qpack_enc);
+  s.consume_transmit(0);
+  {
+    let t = s
+      .poll_transmit()
+      .expect("GOAWAY preempts stalled QPACK setup");
+    assert_eq!(t.kind(), StreamKind::Existing(s_ctrl));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(qpack_enc)),
+    "registered QPACK encoder stream resumes on Existing(id)"
+  );
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenUni(StreamRole::QpackDecOut))
+  );
+  assert!(s.poll_transmit().is_none());
 
   // Part B: partial writes on GOAWAY itself resume cleanly without resending written bytes.
   let (mut s, control, accepted) = server_ready_for_response_data();
@@ -11233,4 +11280,63 @@ fn misplaced_goaway_on_general_request_stream_fails_connection() {
     Some(Event::ConnError(H3Error::FrameUnexpected))
   );
   assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn mid_frame_fin_on_general_stream_fails_connection() {
+  // RFC 9114 §7.1: a clean FIN that truncates a frame requires a connection-level
+  // H3_FRAME_ERROR in General mode on both roles (live and abandoned iterators), while
+  // a frame-boundary FIN before any HEADERS remains a stream-scoped RequestIncomplete.
+  let mut scratch = std::vec![0u8; 512];
+
+  // General client — mid-frame FIN inside a response HEADERS frame.
+  let mut c = general_client_after_peer_settings();
+  let req = StreamId::new(0);
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c
+      .handle_stream(req, &[0x01, 0x05, 0x00], &mut scratch)
+      .expect("partial frame ok");
+    assert!(frames.next().expect("no full frame yet").is_none());
+  }
+  c.handle_stream_fin(req);
+  assert!(c.is_failed(), "mid-frame FIN fails General client");
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
+  assert_eq!(c.poll_event(), None, "exactly one terminal ConnError");
+  assert!(c.poll_transmit().is_none());
+
+  // General server — mid-frame FIN inside a request DATA frame.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let mut frames = s
+      .handle_stream(accepted, &[0x00, 0x05, b'a'], &mut scratch)
+      .expect("partial DATA ok");
+    let _ = frames.next().expect("partial DATA chunk");
+  }
+  s.handle_stream_fin(accepted);
+  assert!(s.is_failed(), "mid-frame FIN fails General server");
+  assert_eq!(s.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
+  assert_eq!(s.poll_event(), None);
+  assert!(s.poll_transmit().is_none());
+
+  // Abandoned-iterator sibling on General client: valid 200 HEADERS followed by a
+  // truncated DATA frame, iterator dropped without polling (marking `abandoned`), then
+  // clean FIN.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  let mut truncated = request_headers_frame(&RESPONSE[..]);
+  truncated.extend_from_slice(&[0x00, 0x05, b'a']);
+  {
+    let _frames = c
+      .handle_stream(req, &truncated, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(!c.is_failed(), "abandoned stream has not failed yet");
+  c.handle_stream_fin(req);
+  assert!(c.is_failed(), "abandoned mid-frame FIN fails connection");
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
+  assert_eq!(c.poll_event(), None);
+  assert!(c.poll_transmit().is_none());
 }

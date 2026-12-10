@@ -1079,6 +1079,144 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     );
     assert!(client.poll_transmit().is_none());
   }
+
+  // Bare client with zero request slots: rejected CONNECT registration purges the
+  // partially written HEADERS suffix so nothing follows RESET_STREAM.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 0] = [];
+    let mut client = BorrowedConnection::<Client>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    client.open_with(REQUEST_HEADERS).expect("open_with");
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::OpenRequest)
+    );
+    client.consume_transmit(1);
+    let req_id = StreamId::new(0);
+    client.provide_stream(StreamRole::Request, req_id);
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: req_id,
+        code: H3Error::RequestRejected.code()
+      })
+    );
+    assert!(
+      client.poll_transmit().is_none(),
+      "capacity-rejected CONNECT leaves no HEADERS suffix queued on bare tier"
+    );
+  }
+
+  // Bare client: partial SETTINGS write resumes on Existing(control) before GOAWAY.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut client = BorrowedConnection::<Client>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    let settings_len = {
+      let t = client.poll_transmit().expect("control SETTINGS");
+      assert_eq!(t.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
+      t.len()
+    };
+    let control = StreamId::new(2);
+    client.provide_stream(StreamRole::ControlOut, control);
+    client.consume_transmit(1);
+    assert_eq!(client.goaway(), Ok(Some(0)));
+    {
+      let t = client
+        .poll_transmit()
+        .expect("SETTINGS remainder on Existing(control)");
+      assert_eq!(t.kind(), StreamKind::Existing(control));
+      assert_eq!(t.len(), settings_len - 1);
+    }
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::OpenUni(StreamRole::QpackEncOut))
+    );
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::OpenUni(StreamRole::QpackDecOut))
+    );
+    let goaway_ok = {
+      let t = client.poll_transmit().expect("GOAWAY follows SETTINGS");
+      t.kind() == StreamKind::Existing(control) && t.bytes() == [0x07, 0x01, 0x00]
+    };
+    assert!(goaway_ok);
+    assert!(client.poll_transmit().is_none());
+  }
+
+  // Bare General client: mid-frame FIN fails the connection with FrameError.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let get: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      (":authority", "example.com"),
+    ];
+    let req = StreamId::new(0);
+    client.open_request(req, get).expect("open_request");
+    while client.poll_transmit().is_some() {}
+    if let Ok(mut frames) = client.handle_stream(req, &[0x01, 0x05, 0x00], &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    client.handle_stream_fin(req);
+    assert!(client.is_failed());
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::ConnError(H3Error::FrameError))
+    );
+    assert!(client.poll_transmit().is_none());
+  }
 }
 
 #[test]

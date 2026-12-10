@@ -1221,10 +1221,10 @@ fn general_client_with_trailing(id: StreamId, trailing: &[u8]) -> (Harness<Gener
 }
 
 #[test]
-fn live_qpack_malformed_trailers_on_general_stream_resets_not_silent() {
-  // A QPACK-decode-malformed TRAILERS section on a general client stream surfaces as a
-  // RESET_STREAM (a real stream-scoped reset), NOT a silent `Err` that leaves the stream
-  // live. The connection survives.
+fn live_qpack_malformed_trailers_on_general_stream_fails_connection() {
+  // RFC 9204 §4.5.1 / §7.4: a peer QPACK decompression violation (here a non-zero
+  // Required Insert Count) is a connection error (QPACK_DECOMPRESSION_FAILED), not a
+  // silent `Err` or per-stream reset, even on a general stream.
   let id = StreamId::new(0);
   let (mut h, bytes) =
     general_client_with_trailing(id, &headers_frame_from_qpack(&MALFORMED_QPACK_PREFIX));
@@ -1255,29 +1255,21 @@ fn live_qpack_malformed_trailers_on_general_stream_resets_not_silent() {
     );
     drop(frames);
   }
-  // The error was a STREAM error: the connection is NOT failed, and the next API entry
-  // materializes a RESET_STREAM for `id` (not a silent no-op).
   assert!(
-    !h.client.is_failed(),
-    "a malformed trailers on a general stream is not connection-fatal"
+    h.client.is_failed(),
+    "peer QPACK decompression failure on trailers is connection-fatal"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "a RESET_STREAM(QpackDecompressionFailed) for the stream is enqueued, not silently dropped"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
-  assert!(h.client.stream_is_gone(id), "the reset stream is freed");
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
-fn drop_qpack_malformed_trailers_on_general_stream_resets_like_next() {
+fn drop_qpack_malformed_trailers_on_general_stream_fails_like_next() {
   // The SAME malformed trailers, but the driver DROPS `Frames` without consuming the
-  // section, classifies identically to the live path — the stream resets, the connection
-  // survives.
+  // section, classifies identically to the live path — connection-fatal.
   let id = StreamId::new(0);
   let (mut h, bytes) =
     general_client_with_trailing(id, &headers_frame_from_qpack(&MALFORMED_QPACK_PREFIX));
@@ -1290,22 +1282,14 @@ fn drop_qpack_malformed_trailers_on_general_stream_resets_like_next() {
       .expect("builds iterator");
   }
   assert!(
-    !h.client.is_failed(),
-    "drop path: still not connection-fatal"
+    h.client.is_failed(),
+    "drop path: peer QPACK error is connection-fatal like next"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes on drop")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "drop path resets the stream identically to next"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
-  assert!(
-    h.client.stream_is_gone(id),
-    "drop path frees the reset stream"
-  );
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
@@ -1461,9 +1445,9 @@ fn interim_then_malformed_interim(malformed_qpack: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn live_qpack_malformed_interim_on_general_stream_resets_not_silent() {
-  // A QPACK-malformed SECOND interim 1xx section on a general client stream resets the
-  // stream (not a silent `Err`); the connection survives.
+fn live_qpack_malformed_interim_on_general_stream_fails_connection() {
+  // RFC 9204 §3.1 / §7.4: a peer QPACK decompression violation on a second interim
+  // section is connection-fatal (QPACK_DECOMPRESSION_FAILED), not a silent `Err`.
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id);
   let bytes = interim_then_malformed_interim(&MALFORMED_QPACK_FIRST_LINE);
@@ -1485,25 +1469,19 @@ fn live_qpack_malformed_interim_on_general_stream_resets_not_silent() {
     assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
   }
   assert!(
-    !h.client.is_failed(),
-    "a malformed interim on a general stream is not connection-fatal"
+    h.client.is_failed(),
+    "peer QPACK error on interim is connection-fatal"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "the malformed interim resets the stream"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
-  assert!(h.client.stream_is_gone(id), "the reset stream is freed");
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
-fn drop_qpack_malformed_interim_on_general_stream_resets_like_next() {
-  // The SAME malformed interim DROPPED classifies identically — the stream resets, the
-  // connection survives.
+fn drop_qpack_malformed_interim_on_general_stream_fails_like_next() {
+  // The SAME malformed interim DROPPED classifies identically — connection-fatal.
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id);
   let bytes = interim_then_malformed_interim(&MALFORMED_QPACK_FIRST_LINE);
@@ -1515,18 +1493,14 @@ fn drop_qpack_malformed_interim_on_general_stream_resets_like_next() {
       .expect("builds iterator");
   }
   assert!(
-    !h.client.is_failed(),
-    "drop path: still not connection-fatal"
+    h.client.is_failed(),
+    "drop path: peer QPACK error on interim is connection-fatal"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes on drop")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "drop path resets the stream like next"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
@@ -1953,11 +1927,9 @@ fn client_malformed_second_leading_after_final_still_rejected_as_trailers() {
 }
 
 #[test]
-fn live_malformed_first_headers_on_general_stream_resets_not_silent() {
-  // FIRST section: completing the parity set — a malformed FIRST response section on a
-  // general client stream resets the stream on the live path. (The FSM eager-validates the
-  // FIRST section, so this is routed at `advance`; the test pins the per-stream scope and
-  // the next/drop parity below.)
+fn live_malformed_first_headers_on_general_stream_fails_connection() {
+  // RFC 9204 §3.1 / §7.4: a peer QPACK decompression error on the first response
+  // HEADERS section is connection-fatal on General as well as Tunnel.
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id);
   let bytes = headers_frame_from_qpack(&MALFORMED_QPACK_FIRST_LINE);
@@ -1970,24 +1942,20 @@ fn live_malformed_first_headers_on_general_stream_resets_not_silent() {
     assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
   }
   assert!(
-    !h.client.is_failed(),
-    "a malformed first response on a general stream is not connection-fatal"
+    h.client.is_failed(),
+    "peer QPACK decompression failure is connection-fatal"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "the malformed first response resets the stream"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
+  assert!(h.client.poll_transmit().is_none());
 }
 
 #[test]
-fn drop_malformed_first_headers_on_general_stream_resets_like_next() {
-  // FIRST section: the SAME malformed first response DROPPED resets the stream identically
-  // to the live path (the connection survives).
+fn drop_malformed_first_headers_on_general_stream_fails_like_next() {
+  // FIRST section: the SAME malformed first response DROPPED fails the connection
+  // identically to the live path.
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id);
   let bytes = headers_frame_from_qpack(&MALFORMED_QPACK_FIRST_LINE);
@@ -1999,18 +1967,14 @@ fn drop_malformed_first_headers_on_general_stream_resets_like_next() {
       .expect("builds iterator");
   }
   assert!(
-    !h.client.is_failed(),
-    "drop path: a malformed first response on a general stream is not fatal"
+    h.client.is_failed(),
+    "drop path: peer QPACK error is connection-fatal like next"
   );
-  let kind = h
-    .client
-    .poll_transmit()
-    .expect("a reset transmit materializes on drop")
-    .kind();
-  assert!(
-    matches!(kind, StreamKind::ResetStream { id: rid, code } if rid == id && code == H3Error::QpackDecompressionFailed.code()),
-    "drop path resets the stream like next"
+  assert_eq!(
+    h.client.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
   );
+  assert!(h.client.poll_transmit().is_none());
 }
 
 // ── after a malformed General-mode request records a deferred pending reset, a condemned
@@ -11541,4 +11505,213 @@ fn duplicate_peer_control_stream_fails_across_explicit_and_auto_registration() {
     c.poll_event(),
     Some(Event::ConnError(H3Error::StreamCreation))
   );
+}
+
+#[test]
+fn polling_required_reset_after_peer_fin_or_reset_does_not_recreate_tombstone() {
+  // If a deferred required reset is recorded (e.g. local HEADERS accumulator overflow)
+  // and peer FIN or peer RESET arrives BEFORE `poll_transmit`, reconciliation runs once
+  // and the tombstone is cleared. Polling the queued required reset afterwards must NOT
+  // recreate the closed stream's tombstone.
+  let mut hdr = [0u8; 16];
+  let claim = (HDR_CAP + 1) as u64;
+  let hn =
+    crate::frame::encode_header(FrameType::Headers, claim, &mut hdr).expect("HEADERS frame header");
+  let mut oversized = Vec::with_capacity(hn + HDR_CAP + 1);
+  oversized.extend_from_slice(&hdr[..hn]);
+  oversized.resize(hn + HDR_CAP + 1, 0u8);
+  let mut scratch = std::vec![0u8; 512];
+
+  let mut c = general_client_after_peer_settings();
+  for i in 0..6u64 {
+    let id = StreamId::new(i * 4);
+    c.open_request(id, &GET_REQUEST[..]).expect("open");
+    assert_eq!(drain_transmits(&mut c), 1);
+    {
+      let mut frames = c
+        .handle_stream(id, &oversized, &mut scratch)
+        .expect("iterator built");
+      assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+    }
+    if i.is_multiple_of(2) {
+      c.handle_stream_fin(id);
+    } else {
+      c.handle_stream_reset(id, 0x010c);
+    }
+    assert_eq!(
+      c.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert!(c.poll_transmit().is_none());
+    assert_eq!(
+      c.reset_tombstones.len(),
+      0,
+      "tombstone must not be recreated after peer close + reset poll (iter {i})"
+    );
+  }
+}
+
+#[test]
+fn invalid_qpack_static_index_fails_connection_while_small_scratch_resets_stream() {
+  // RFC 9204 §3.1 / §7.4: an out-of-range static index (index 99: 0x00 0x00 0xff 0x24)
+  // fails the connection with QPACK_DECOMPRESSION_FAILED on both `next()` and `Drop`,
+  // whereas caller Huffman scratch exhaustion (`QpackError::Buffer`) stays stream-scoped
+  // (H3_EXCESSIVE_LOAD) so sibling streams survive.
+  let bad_static = headers_frame_from_qpack(&[0x00, 0x00, 0xff, 0x24]);
+  let mut scratch = std::vec![0u8; 512];
+
+  // Bad static index — explicit `next()`.
+  let mut c = general_client_after_peer_settings();
+  let s0 = StreamId::new(0);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c
+      .handle_stream(s0, &bad_static, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+  }
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Bad static index — dropped iterator.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c
+      .handle_stream(s0, &bad_static, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Local Huffman scratch exhaustion (`QpackError::Buffer`) stays stream-scoped.
+  let mut huff_qpack = std::vec![0x00u8, 0x00]; // prefix: RIC=0, Base=0
+  huff_qpack.push(0xd9); // :status: 200
+  huff_qpack.push(0x26); // literal name, N=0, H=0, len=6
+  huff_qpack.extend_from_slice(b"x-long");
+  huff_qpack.push(0x84); // H=1, len=4
+  huff_qpack.extend_from_slice(&[0x18, 0xc6, 0x31, 0x8f]); // 6 'a's + 11 padding
+  let valid_huff_frame = headers_frame_from_qpack(&huff_qpack);
+  let mut tiny_scratch = [0u8; 1];
+
+  // Live `next()` path with tiny scratch.
+  let mut c = general_client_after_peer_settings();
+  let s4 = StreamId::new(4);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let mut frames = c
+      .handle_stream(s4, &valid_huff_frame, &mut tiny_scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+  }
+  assert!(!c.is_failed(), "tiny scratch stays stream-scoped");
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(!c.stream_is_gone(s0));
+
+  // Dropped-iterator path with tiny scratch.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s4, &valid_huff_frame, &mut tiny_scratch)
+      .expect("iterator built");
+  }
+  assert!(!c.is_failed(), "drop path keeps tiny scratch stream-scoped");
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(!c.stream_is_gone(s0));
+}
+
+#[test]
+fn push_promise_on_request_stream_is_frame_unexpected_for_server_and_id_error_for_client() {
+  // RFC 9114 §7.2.5: PUSH_PROMISE (type 0x05) on a request stream is H3_FRAME_UNEXPECTED
+  // for a server and H3_ID_ERROR for a client that never enabled server push, on both
+  // `next()` and iterator drop.
+  let push_promise: &[u8] = &[0x05, 0x01, 0x00];
+  let mut scratch = std::vec![0u8; 256];
+
+  // Server General — explicit `next()` and drop.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let mut frames = s
+      .handle_stream(accepted, push_promise, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let _frames = s
+      .handle_stream(accepted, push_promise, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  // Client General — explicit `next()` and drop.
+  let mut c = general_client_after_peer_settings();
+  let req = StreamId::new(0);
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c
+      .handle_stream(req, push_promise, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::IdError));
+  }
+  assert!(c.is_failed());
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::IdError)));
+  assert!(c.poll_transmit().is_none());
+
+  let mut c = general_client_after_peer_settings();
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c
+      .handle_stream(req, push_promise, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(c.is_failed());
+  assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::IdError)));
+  assert!(c.poll_transmit().is_none());
 }

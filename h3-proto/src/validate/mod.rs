@@ -111,8 +111,26 @@ enum StatusClass {
 ///   be lowercase;
 /// - **Trailers:** no pseudo-headers; no connection-specific fields.
 pub fn validate(kind: MessageKind, headers: &mut HeaderSet<'_>) -> Result<(), H3Error> {
+  validate_with(kind, headers, crate::qpack::QpackError::to_h3)
+}
+
+/// Connection-layer sibling of [`validate`]: maps caller scratch-buffer exhaustion
+/// (`QpackError::Buffer`) to [`H3Error::ExcessiveLoad`] while keeping peer QPACK
+/// decoding errors as [`H3Error::QpackDecompressionFailed`].
+pub(crate) fn validate_connection(
+  kind: MessageKind,
+  headers: &mut HeaderSet<'_>,
+) -> Result<(), H3Error> {
+  validate_with(kind, headers, crate::qpack::QpackError::to_connection_h3)
+}
+
+fn validate_with(
+  kind: MessageKind,
+  headers: &mut HeaderSet<'_>,
+  map_qpack: fn(crate::qpack::QpackError) -> H3Error,
+) -> Result<(), H3Error> {
   let mut scan = Scan::default();
-  while let Some(pair) = headers.next().map_err(|e| e.to_h3())? {
+  while let Some(pair) = headers.next().map_err(map_qpack)? {
     let name = pair.name();
     if let Some(pseudo) = name.strip_prefix(':') {
       // A pseudo-header. It must precede every regular field, and (for the names
@@ -420,7 +438,23 @@ fn check_trailers(scan: &Scan) -> Result<(), H3Error> {
 /// client leading section as interim before choosing the [`MessageKind`] for the
 /// full [`validate`] pass; the full pseudo-header validation lives in [`validate`].
 pub fn response_is_interim(headers: &mut HeaderSet<'_>) -> Result<Option<bool>, H3Error> {
-  while let Some(pair) = headers.next().map_err(|e| e.to_h3())? {
+  response_is_interim_with(headers, crate::qpack::QpackError::to_h3)
+}
+
+/// Connection-layer sibling of [`response_is_interim`]: maps caller scratch-buffer
+/// exhaustion (`QpackError::Buffer`) to [`H3Error::ExcessiveLoad`] while keeping peer
+/// QPACK decoding errors as [`H3Error::QpackDecompressionFailed`].
+pub(crate) fn response_is_interim_connection(
+  headers: &mut HeaderSet<'_>,
+) -> Result<Option<bool>, H3Error> {
+  response_is_interim_with(headers, crate::qpack::QpackError::to_connection_h3)
+}
+
+fn response_is_interim_with(
+  headers: &mut HeaderSet<'_>,
+  map_qpack: fn(crate::qpack::QpackError) -> H3Error,
+) -> Result<Option<bool>, H3Error> {
+  while let Some(pair) = headers.next().map_err(map_qpack)? {
     if pair.name() == ":status" {
       return Ok(Some(classify_status(pair.value()) == StatusClass::Interim));
     }

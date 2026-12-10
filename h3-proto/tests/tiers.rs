@@ -1077,7 +1077,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
         .handle_stream(req, goaway, &mut scratch)
         .expect("iterator built");
     }
-    assert!(client.is_failed());
+    assert!(client.is_terminal());
     assert_eq!(
       client.poll_event(),
       Some(Event::ConnError(H3Error::FrameUnexpected))
@@ -1086,7 +1086,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
   }
 
   // Bare client with zero request slots: rejected CONNECT registration purges the
-  // partially written HEADERS suffix so nothing follows RESET_STREAM.
+  // partially written HEADERS suffix and aborts both directions with H3_REQUEST_CANCELLED.
   {
     let mut request_headers = [0u8; HDR_CAP];
     let mut control_payload = [0u8; CTRL_CAP];
@@ -1124,10 +1124,30 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
         code: H3Error::RequestCancelled.code()
       })
     );
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::StopSending {
+        id: req_id,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
     assert!(
       client.poll_transmit().is_none(),
       "capacity-rejected CONNECT leaves no HEADERS suffix queued on bare tier"
     );
+
+    // Sibling: peer FIN before polling suppresses StopSending while keeping ResetStream.
+    let req_id2 = StreamId::new(4);
+    client.provide_stream(StreamRole::Request, req_id2);
+    client.handle_stream_fin(req_id2);
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: req_id2,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    assert!(client.poll_transmit().is_none());
   }
 
   // Bare client: partial SETTINGS write resumes on Existing(control) before GOAWAY.
@@ -1215,7 +1235,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       while let Ok(Some(_)) = frames.next() {}
     }
     client.handle_stream_fin(req);
-    assert!(client.is_failed());
+    assert!(client.is_terminal());
     assert_eq!(
       client.poll_event(),
       Some(Event::ConnError(H3Error::FrameError))
@@ -1225,7 +1245,9 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
 
   // Bare 2-slot General server: second stream gets an empty accumulator (`&mut []`);
   // receiving valid HEADERS on it resets ONLY that stream (H3_EXCESSIVE_LOAD) while
-  // keeping the connection and the first stream alive.
+  // keeping the connection and the first stream alive. Repeating 6 times with peer
+  // FIN/RESET before polling the required reset must never exhaust the 4-slot bare
+  // `ResetTombstones` table.
   {
     let mut request_headers = [0u8; HDR_CAP];
     let mut control_payload = [0u8; CTRL_CAP];
@@ -1249,28 +1271,36 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       while let Ok(Some(_)) = frames.next() {}
     }
     let s0 = StreamId::new(0);
-    let s4 = StreamId::new(4);
     server.provide_stream(StreamRole::Request, s0);
-    server.provide_stream(StreamRole::Request, s4);
-    // Stream 4 has an empty borrowed accumulator; valid HEADERS must stay stream-scoped.
-    {
-      let mut frames = server
-        .handle_stream(s4, &req_wire[..req_len], &mut scratch)
-        .expect("iterator built");
-      assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+    for i in 1..=6u64 {
+      let sid = StreamId::new(i * 4);
+      server.provide_stream(StreamRole::Request, sid);
+      // Stream `sid` has an empty borrowed accumulator; valid HEADERS stay stream-scoped.
+      {
+        let mut frames = server
+          .handle_stream(sid, &req_wire[..req_len], &mut scratch)
+          .expect("iterator built");
+        assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+      }
+      if i.is_multiple_of(2) {
+        server.handle_stream_fin(sid);
+      } else {
+        server.handle_stream_reset(sid, 0x010c);
+      }
+      assert!(
+        !server.is_terminal(),
+        "repeated peer-close-before-reset-poll must not exhaust bare tombstones"
+      );
+      assert_eq!(server.poll_event(), None);
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: sid,
+          code: H3Error::ExcessiveLoad.code()
+        })
+      );
+      assert!(server.poll_transmit().is_none());
     }
-    assert!(
-      !server.is_failed(),
-      "empty borrowed accumulator on stream 4 must not fail the bare General connection"
-    );
-    assert_eq!(server.poll_event(), None);
-    assert_eq!(
-      server.poll_transmit().map(|t| t.kind()),
-      Some(StreamKind::ResetStream {
-        id: s4,
-        code: H3Error::ExcessiveLoad.code()
-      })
-    );
     // Stream 0 (which owns the seeded accumulator) still decodes its request cleanly.
     let mut saw_request = false;
     {

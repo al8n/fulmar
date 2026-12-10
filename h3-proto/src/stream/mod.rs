@@ -268,15 +268,22 @@ pub(crate) enum Advanced {
   Data { start: usize, end: usize },
 }
 
-/// Outcome error from [`Items::advance`], separating local HEADERS accumulator
-/// exhaustion from wire-framing / protocol violations so the connection layer can
-/// keep buffer exhaustion stream-scoped in `General` mode (RFC 9114 §4.2.2) while
-/// treating malformed wire framing as connection-fatal (RFC 9114 §7.1).
+/// Outcome error from [`Items::advance`], separating local resource limits and
+/// role-dependent `PUSH_PROMISE` placement from wire-framing / protocol violations so
+/// the connection layer can keep local buffer exhaustion stream-scoped in `General`
+/// mode (RFC 9114 §4.2.2) while treating malformed wire framing (RFC 9114 §7.1),
+/// misplaced frames (RFC 9114 §7.2), and peer QPACK decoding violations (RFC 9204
+/// §3.1 / §7.4) as connection-fatal.
 pub(crate) enum AdvanceError {
-  /// A wire-framing, placement, push-ID, or QPACK protocol error.
+  /// A wire-framing, placement, or peer QPACK decoding protocol error.
   Protocol(H3Error),
+  /// A `PUSH_PROMISE` frame on a request stream (RFC 9114 §7.2.5: `H3_FRAME_UNEXPECTED`
+  /// on a server, `H3_ID_ERROR` on a client that never enabled server push).
+  PushPromise,
   /// A valid HEADERS section exceeded this stream's local accumulator capacity.
   HeaderBufferFull,
+  /// Decoding a valid HEADERS section exceeded the caller's Huffman scratch buffer.
+  ScratchTooSmall,
 }
 
 impl AdvanceError {
@@ -284,7 +291,9 @@ impl AdvanceError {
   const fn into_h3(self) -> H3Error {
     match self {
       Self::Protocol(e) => e,
+      Self::PushPromise => H3Error::IdError,
       Self::HeaderBufferFull => H3Error::FrameError,
+      Self::ScratchTooSmall => H3Error::QpackDecompressionFailed,
     }
   }
 }
@@ -647,13 +656,12 @@ where
                       remaining: hdr.length(),
                     };
                   }
-                  // PUSH_PROMISE carries a push id, but this crate never enables
-                  // server push (it never sends MAX_PUSH_ID, so the max push id
-                  // stays 0). A PUSH_PROMISE therefore references a push id the
-                  // peer was never granted: H3_ID_ERROR (RFC 9114 §7.2.5 / §8.1),
-                  // not a placement (FrameUnexpected) error.
+                  // PUSH_PROMISE is role-dependent on a request stream (RFC 9114 §7.2.5):
+                  // a server treats it as H3_FRAME_UNEXPECTED; a client that never enabled
+                  // server push treats it as H3_ID_ERROR. Preserve it for the connection
+                  // layer to apply the receiving role.
                   (_, FrameKind::PushPromise) => {
-                    return Err(AdvanceError::Protocol(H3Error::IdError));
+                    return Err(AdvanceError::PushPromise);
                   }
                   // Every remaining type is forbidden on the request stream
                   // (RFC 9114 §7.2 frame placement): SETTINGS / CANCEL_PUSH / GOAWAY
@@ -723,13 +731,12 @@ where
               let fs = hdr_acc
                 .get(..acc_end)
                 .ok_or(AdvanceError::HeaderBufferFull)?;
-              let mut probe = qpack::decode_field_section_into(fs, scratch)
-                .map_err(|e| AdvanceError::Protocol(e.to_h3()))?;
-              while probe
-                .next()
-                .map_err(|e| AdvanceError::Protocol(e.to_h3()))?
-                .is_some()
-              {}
+              let map_qpack = |e: crate::qpack::QpackError| match e {
+                crate::qpack::QpackError::Buffer(_) => AdvanceError::ScratchTooSmall,
+                other => AdvanceError::Protocol(other.to_h3()),
+              };
+              let mut probe = qpack::decode_field_section_into(fs, scratch).map_err(map_qpack)?;
+              while probe.next().map_err(map_qpack)?.is_some() {}
             }
             // Validation passed (or was deferred): only now commit the phase transition
             // and report the completed section's length + placement. The bytes stay in

@@ -144,6 +144,11 @@ pub(crate) struct PendingReset {
   /// GOAWAY, which the GOAWAY has already announced. A required abort that finds the
   /// channel full takes its place.
   best_effort: bool,
+  /// Whether store removal, transmit purge, and reset-tombstone recording have already
+  /// run for this entry. Deferred carrier resets start `false` and flip `true` on their
+  /// single reconciliation pass so a later `poll_transmit` can never recreate a
+  /// tombstone that peer FIN / RESET already cleared.
+  reconciled: bool,
 }
 
 /// The number of distinct stream aborts the dedicated reset channel holds.
@@ -208,27 +213,33 @@ impl PendingResets {
       .any(|s| matches!(s, Some(r) if r.id == id))
   }
 
-  /// Snapshots the ids of every recorded reset into a fixed array (trailing slots stay
-  /// `None`). The reconcile (`reconcile_pending_resets`) copies the ids out FIRST and
-  /// then iterates them, so it can call `&mut self` store / ring methods per id without
-  /// holding a borrow of this channel across the call.
-  pub(crate) fn ids(&self) -> [Option<StreamId>; RESET_CAP] {
+  /// Snapshots the ids of every NOT-YET-RECONCILED recorded reset into a fixed array
+  /// (trailing slots stay `None`) and marks each returned entry reconciled. The
+  /// reconcile (`reconcile_pending_resets`) copies the ids out FIRST so it can call
+  /// `&mut self` store / ring / tombstone methods without holding a borrow of this
+  /// channel, and runs AT MOST ONCE per reset so a subsequent `poll_transmit` can
+  /// never recreate a tombstone that peer FIN / RESET already cleared.
+  pub(crate) fn take_unreconciled_ids(&mut self) -> [Option<StreamId>; RESET_CAP] {
     let mut out = [None; RESET_CAP];
     let mut n = 0usize;
-    for reset in self.slots.iter().flatten() {
-      if let Some(dst) = out.get_mut(n) {
-        *dst = Some(reset.id);
-        n = n.saturating_add(1);
+    for reset in self.slots.iter_mut().flatten() {
+      if !reset.reconciled {
+        reset.reconciled = true;
+        if let Some(dst) = out.get_mut(n) {
+          *dst = Some(reset.id);
+          n = n.saturating_add(1);
+        }
       }
     }
     out
   }
 
-  /// Records a REQUIRED reset for `id` with `code` — a `RESET_STREAM` alone — DEDUPED
-  /// by id (FIRST code wins): a no-op returning `true` if `id` is already recorded. A
-  /// full channel gives up a best-effort GOAWAY rejection to make room. Returns `false`
-  /// only when the channel is full of distinct required aborts (the caller then fails
-  /// the connection closed — `RESET_CAP` distinct undrained resets is pathological).
+  /// Records a deferred REQUIRED reset for `id` with `code` — a `RESET_STREAM` alone —
+  /// DEDUPED by id (FIRST code wins): a no-op returning `true` if `id` is already
+  /// recorded. Marked unreconciled so the next `&mut self` entry frees the stream slot,
+  /// purges its DATA, and tombstones `id` once. A full channel gives up a best-effort
+  /// GOAWAY rejection to make room. Returns `false` only when the channel is full of
+  /// distinct required aborts.
   pub(crate) fn record(&mut self, id: StreamId, code: u64) -> bool {
     self.insert(PendingReset {
       id,
@@ -236,6 +247,22 @@ impl PendingResets {
       reset: true,
       stop: false,
       best_effort: false,
+      reconciled: false,
+    })
+  }
+
+  /// Records a REQUIRED abort whose store removal / DATA purge / tombstone bookkeeping
+  /// has already run synchronously (`reset_stream` with `stop = false`, or local
+  /// capacity cancellation with `stop = true`). DEDUPED by id (FIRST code wins);
+  /// displaces a best-effort GOAWAY rejection when full.
+  pub(crate) fn record_reconciled(&mut self, id: StreamId, code: u64, stop: bool) -> bool {
+    self.insert(PendingReset {
+      id,
+      code,
+      reset: true,
+      stop,
+      best_effort: false,
+      reconciled: true,
     })
   }
 
@@ -251,6 +278,7 @@ impl PendingResets {
       reset: true,
       stop: true,
       best_effort: true,
+      reconciled: true,
     })
   }
 

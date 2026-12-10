@@ -1138,24 +1138,15 @@ where
     }
   }
 
-  /// Tombstones every queued [`StreamKind::OpenRequest`] transmit that has not yet
-  /// opened a stream: every unpolled `OpenRequest`, plus an in-flight head that
-  /// made zero progress (`consume(0)`) with `stream_allocated == false`. Preserves
-  /// any in-flight head that wrote bytes (`consumed > 0`) or whose stream was
-  /// already allocated (`stream_allocated == true`), and preserves an implicitly
-  /// acknowledged head (`!consume_seen`). Returns how many transmits were
+  /// Tombstones every unpolled [`StreamKind::OpenRequest`] transmit in the ring
+  /// (skipping any in-flight `front`, whose zero-progress withdrawal is deferred until
+  /// the next `poll_transmit` so a driver that already allocated the stream can still
+  /// register it via `provide_stream` beforehand). Returns how many transmits were
   /// withdrawn.
-  pub(crate) fn withdraw_open_requests(&mut self, stream_allocated: bool) -> usize {
+  pub(crate) fn withdraw_open_requests(&mut self) -> usize {
     let capacity = self.capacity_via_mut();
     let mut withdrawn = 0usize;
-    let first = if self.front.is_some() {
-      if !stream_allocated && self.withdraw_unstarted_front_open_request() {
-        withdrawn = 1;
-      }
-      1
-    } else {
-      0
-    };
+    let first = usize::from(self.front.is_some());
     for offset in first..self.len.min(capacity) {
       let index = wrap_add(self.head, offset, capacity);
       if let Some(slot) = self.slots.get_mut(index)

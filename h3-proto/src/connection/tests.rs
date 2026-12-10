@@ -11321,13 +11321,13 @@ fn mid_frame_fin_on_general_stream_fails_connection() {
   assert!(s.poll_transmit().is_none());
 
   // Abandoned-iterator sibling on General client: valid 200 HEADERS followed by a
-  // truncated DATA frame, iterator dropped without polling (marking `abandoned`), then
-  // clean FIN.
+  // truncated trailing HEADERS frame, iterator dropped without polling (marking
+  // `abandoned`), then clean FIN.
   let mut c = general_client_after_peer_settings();
   c.open_request(req, &GET_REQUEST[..]).expect("open request");
   assert_eq!(drain_transmits(&mut c), 1);
   let mut truncated = request_headers_frame(&RESPONSE[..]);
-  truncated.extend_from_slice(&[0x00, 0x05, b'a']);
+  truncated.extend_from_slice(&[0x01, 0x05, 0x00]);
   {
     let _frames = c
       .handle_stream(req, &truncated, &mut scratch)
@@ -11339,4 +11339,206 @@ fn mid_frame_fin_on_general_stream_fails_connection() {
   assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::FrameError)));
   assert_eq!(c.poll_event(), None);
   assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn oversized_headers_buffer_is_stream_scoped_in_general_mode() {
+  // RFC 9114 §4.2.2: a valid HEADERS section that exceeds this stream's local
+  // accumulator resets only that stream in General mode (H3_EXCESSIVE_LOAD) rather
+  // than failing unrelated sibling streams on the connection, on both `next()` and
+  // iterator drop.
+  let mut hdr = [0u8; 16];
+  let claim = (HDR_CAP + 1) as u64;
+  let hn =
+    crate::frame::encode_header(FrameType::Headers, claim, &mut hdr).expect("HEADERS frame header");
+  let mut oversized = Vec::with_capacity(hn + HDR_CAP + 1);
+  oversized.extend_from_slice(&hdr[..hn]);
+  oversized.resize(hn + HDR_CAP + 1, 0u8);
+  let mut scratch = std::vec![0u8; 512];
+
+  // Live `next()` path.
+  let mut c = general_client_after_peer_settings();
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let mut frames = c
+      .handle_stream(s4, &oversized, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+  }
+  assert!(
+    !c.is_failed(),
+    "local HEADERS accumulator overflow must not fail a General connection"
+  );
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(!c.stream_is_gone(s0), "sibling stream s0 stays live");
+
+  // Dropped-iterator path.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s4, &oversized, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(!c.is_failed(), "drop path keeps General connection live");
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(!c.stream_is_gone(s0), "sibling stream s0 stays live");
+}
+
+#[test]
+fn late_provide_stream_before_next_poll_preserves_connect_across_goaway() {
+  // Stream allocation (`provide_stream`) and write progress (`consume_transmit(0)`)
+  // are reported separately. If a driver polls `OpenRequest`, opens the stream, sees
+  // GOAWAY, reports `consume_transmit(0)`, and THEN registers the stream ID before the
+  // next `poll_transmit`, the HEADERS must bind to `Existing(id)` and be delivered.
+  let req_id = StreamId::new(0);
+
+  // Order 1: peer GOAWAY -> consume_transmit(0) -> provide_stream -> poll_transmit.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  c.consume_transmit(0);
+  c.provide_stream(StreamRole::Request, req_id);
+  {
+    let t = c
+      .poll_transmit()
+      .expect("late-registered stream still receives its HEADERS");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total);
+  }
+  assert!(c.poll_transmit().is_none());
+
+  // Order 2: consume_transmit(0) -> peer GOAWAY -> provide_stream -> poll_transmit.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  c.provide_stream(StreamRole::Request, req_id);
+  {
+    let t = c
+      .poll_transmit()
+      .expect("late-registered stream still receives its HEADERS");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total);
+  }
+  assert!(c.poll_transmit().is_none());
+
+  // Order 3: consume_transmit(0) -> local goaway() -> provide_stream -> poll_transmit.
+  let control = StreamId::new(2);
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  c.consume_transmit(0);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  c.provide_stream(StreamRole::Request, req_id);
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  {
+    let t = c
+      .poll_transmit()
+      .expect("allocated stream resumes on Existing(id) after local GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total);
+  }
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn duplicate_peer_control_stream_fails_across_explicit_and_auto_registration() {
+  // RFC 9114 §6.2.1: critical-role ownership must be unified across explicit
+  // `provide_stream` and automatic uni-stream classification in either order, so a
+  // second peer control stream fails with H3_STREAM_CREATION_ERROR instead of
+  // injecting GOAWAY.
+  let mut scratch = std::vec![0u8; 256];
+
+  // Order A: explicit `provide_stream(ControlIn, 3)`, then auto-classified stream 7.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  drain_transmits(&mut c);
+  c.provide_stream(StreamRole::ControlIn, StreamId::new(3));
+  assert!(
+    c.handle_stream(StreamId::new(3), &[0x04, 0x02, 0x08, 0x01], &mut scratch)
+      .is_ok()
+  );
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  // Second peer control stream carrying type byte 0x00 + GOAWAY(0) must be rejected.
+  let err = c
+    .handle_stream(StreamId::new(7), &[0x00, 0x07, 0x01, 0x00], &mut scratch)
+    .err();
+  assert_eq!(err, Some(H3Error::StreamCreation));
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::StreamCreation))
+  );
+  assert_eq!(c.peer_goaway(), None, "duplicate control stream ignored");
+
+  // Order B: auto-classified stream 3, then idempotent same-id provide_stream, then
+  // conflicting provide_stream on stream 7.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlIn, StreamId::new(3));
+  assert!(
+    !c.is_failed(),
+    "same-id ControlIn registration is idempotent"
+  );
+  c.provide_stream(StreamRole::ControlIn, StreamId::new(7));
+  assert!(
+    c.is_failed(),
+    "distinct ControlIn id fails with StreamCreation"
+  );
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::StreamCreation))
+  );
+
+  // QPACK inbound sibling: explicit QpackEncIn then auto-classified second encoder stream.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  drain_transmits(&mut c);
+  c.provide_stream(StreamRole::QpackEncIn, StreamId::new(7));
+  assert_eq!(
+    c.handle_stream(StreamId::new(11), &[0x02], &mut scratch)
+      .err(),
+    Some(H3Error::StreamCreation)
+  );
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::StreamCreation))
+  );
 }

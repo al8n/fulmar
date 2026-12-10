@@ -298,18 +298,19 @@ fn bare_tier_open_request_at_capacity_errs_without_headers() {
   assert!(first_nonempty, "the request HEADERS carry bytes");
 
   // Second `open_request` overflows the 1-slot store: it must return Err and enqueue NO
-  // HEADERS for the over-capacity id.
+  // HEADERS for the over-capacity id. RFC 9114 §4.1.1 reserves H3_REQUEST_REJECTED for
+  // servers; a client cancelling its own overflow stream uses H3_REQUEST_CANCELLED.
   let overflow = StreamId::new(4);
   let err = conn
     .open_request(overflow, get)
     .expect_err("at-capacity open_request must error");
   assert!(
-    matches!(err, h3_proto::Error::Protocol(H3Error::RequestRejected)),
-    "the over-capacity open is RequestRejected, got {err:?}"
+    matches!(err, h3_proto::Error::Protocol(H3Error::RequestCancelled)),
+    "the over-capacity client open is RequestCancelled, got {err:?}"
   );
-  // The ONLY transmit for the over-capacity id is its RESET_STREAM(RequestRejected) — never
-  // request HEADERS (no `Existing(overflow)`). Copy each transmit's facts out so the borrow
-  // ends before the next poll.
+  // The ONLY transmit for the over-capacity id is its RESET_STREAM(RequestCancelled) —
+  // never request HEADERS (no `Existing(overflow)`). Copy each transmit's facts out so
+  // the borrow ends before the next poll.
   let mut saw_reset = false;
   loop {
     let next = {
@@ -322,7 +323,11 @@ fn bare_tier_open_request_at_capacity_errs_without_headers() {
     match kind {
       StreamKind::ResetStream { id, code } => {
         assert_eq!(id, overflow, "the reset targets the over-capacity id");
-        assert_eq!(code, H3Error::RequestRejected.code(), "H3_REQUEST_REJECTED");
+        assert_eq!(
+          code,
+          H3Error::RequestCancelled.code(),
+          "H3_REQUEST_CANCELLED"
+        );
         assert!(empty, "a RESET_STREAM carries no bytes");
         saw_reset = true;
       }
@@ -334,7 +339,7 @@ fn bare_tier_open_request_at_capacity_errs_without_headers() {
   }
   assert!(
     saw_reset,
-    "the over-capacity stream is reset with H3_REQUEST_REJECTED"
+    "the over-capacity client stream is reset with H3_REQUEST_CANCELLED"
   );
   // The connection survives: overflow is not connection-fatal, so no terminal ConnError.
   assert!(
@@ -1116,7 +1121,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       client.poll_transmit().map(|t| t.kind()),
       Some(StreamKind::ResetStream {
         id: req_id,
-        code: H3Error::RequestRejected.code()
+        code: H3Error::RequestCancelled.code()
       })
     );
     assert!(
@@ -1216,6 +1221,69 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       Some(Event::ConnError(H3Error::FrameError))
     );
     assert!(client.poll_transmit().is_none());
+  }
+
+  // Bare 2-slot General server: second stream gets an empty accumulator (`&mut []`);
+  // receiving valid HEADERS on it resets ONLY that stream (H3_EXCESSIVE_LOAD) while
+  // keeping the connection and the first stream alive.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 2] = [StreamSlot::EMPTY, StreamSlot::EMPTY];
+    let mut server = BorrowedConnection::<Server, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    server.start().expect("start failed");
+    while server.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = server.handle_stream(StreamId::new(2), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let s0 = StreamId::new(0);
+    let s4 = StreamId::new(4);
+    server.provide_stream(StreamRole::Request, s0);
+    server.provide_stream(StreamRole::Request, s4);
+    // Stream 4 has an empty borrowed accumulator; valid HEADERS must stay stream-scoped.
+    {
+      let mut frames = server
+        .handle_stream(s4, &req_wire[..req_len], &mut scratch)
+        .expect("iterator built");
+      assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+    }
+    assert!(
+      !server.is_failed(),
+      "empty borrowed accumulator on stream 4 must not fail the bare General connection"
+    );
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s4,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    // Stream 0 (which owns the seeded accumulator) still decodes its request cleanly.
+    let mut saw_request = false;
+    {
+      let mut frames = server
+        .handle_stream(s0, &req_wire[..req_len], &mut scratch)
+        .expect("stream 0 still live");
+      while let Ok(Some(frame)) = frames.next() {
+        if matches!(frame, h3_proto::Frame::Request(_)) {
+          saw_request = true;
+        }
+      }
+    }
+    assert!(saw_request, "sibling stream 0 unaffected");
   }
 }
 

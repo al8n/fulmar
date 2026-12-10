@@ -1638,6 +1638,40 @@ impl QpackDecoderState {
   }
 }
 
+/// Compact 8-byte `Option<u64>` for a 62-bit QUIC varint GOAWAY identifier: stores
+/// `id + 1` in a `NonZeroU64` (valid because every QUIC varint satisfies
+/// `id <= crate::varint::MAX < u64::MAX`), halving inline storage vs `Option<u64>`.
+#[derive(Clone, Copy)]
+struct OptGoAwayId(Option<core::num::NonZeroU64>);
+
+impl OptGoAwayId {
+  const NONE: Self = Self(None);
+
+  /// Encodes a 62-bit varint identifier, returning `None` if `id > crate::varint::MAX`.
+  const fn some(id: u64) -> Option<Self> {
+    if id > crate::varint::MAX {
+      return None;
+    }
+    match core::num::NonZeroU64::new(id.wrapping_add(1)) {
+      Some(nz) => Some(Self(Some(nz))),
+      None => None,
+    }
+  }
+
+  /// Decodes the stored GOAWAY identifier, or `None` if unset.
+  const fn get(self) -> Option<u64> {
+    match self.0 {
+      Some(nz) => Some(nz.get().saturating_sub(1)),
+      None => None,
+    }
+  }
+
+  /// Whether a GOAWAY identifier has been stored.
+  const fn is_some(self) -> bool {
+    self.0.is_some()
+  }
+}
+
 /// The peer control stream's continuous frame parser (RFC 9114 §6.2.1 / §7.2).
 ///
 /// The first frame MUST be SETTINGS (else [`H3Error::MissingSettings`]). After
@@ -1668,7 +1702,7 @@ struct ControlState<'a, B = DefaultCtrlBuf<'a>> {
   /// The identifier of the peer's most recent GOAWAY — the lowest it has sent,
   /// since a larger one is rejected — or `None` before any. Read by
   /// [`Connection::peer_goaway`] and the new-request gates.
-  goaway: Option<u64>,
+  goaway: OptGoAwayId,
   cur: CtrlCur,
   hdr_buf: [u8; CTRL_HDR_CAP],
   hdr_len: usize,
@@ -1692,7 +1726,7 @@ impl<B> ControlState<'_, B> {
   fn with_buffer(payload: B) -> Self {
     Self {
       settings_seen: false,
-      goaway: None,
+      goaway: OptGoAwayId::NONE,
       cur: CtrlCur::None,
       hdr_buf: [0u8; CTRL_HDR_CAP],
       hdr_len: 0,
@@ -1800,11 +1834,12 @@ impl<B> ControlState<'_, B> {
     if is_client && !is_client_bidi(id) {
       return Err(H3Error::IdError);
     }
-    match self.goaway {
+    let encoded = OptGoAwayId::some(id).ok_or(H3Error::IdError)?;
+    match self.goaway.get() {
       Some(last) if id > last => Err(H3Error::IdError),
       Some(last) if id == last => Ok(false),
       _ => {
-        self.goaway = Some(id);
+        self.goaway = encoded;
         Ok(true)
       }
     }
@@ -2404,7 +2439,7 @@ pub struct Connection<
   /// (RFC 9114 §5.2), or `None` before that. Fixed by the first call. A client then
   /// opens no new request; a server rejects every new request stream at or above it
   /// (see [`rejected_by_goaway`](Self::rejected_by_goaway)).
-  local_goaway: Option<u64>,
+  local_goaway: OptGoAwayId,
   /// Dedicated transmit slot for this endpoint's own GOAWAY frame, armed by
   /// [`goaway`](Self::goaway) and scheduled independently of the byte [`TxRing`] so
   /// a flow-controlled request/response stream cannot delay GOAWAY indefinitely.
@@ -2673,7 +2708,7 @@ where
       request_sent: false,
       close_pending: false,
       setup_queued: false,
-      local_goaway: None,
+      local_goaway: OptGoAwayId::NONE,
       goaway_tx: GoAwayTx::new(),
       last_tx: LastTransmit::None,
       reset_signal_streak: 0,
@@ -2742,7 +2777,7 @@ where
   /// stream ID (RFC 9000 §2.1), so a driver that relies on it must hand the core the
   /// real QUIC stream IDs. [`Event::GoAway`] announces each change.
   pub const fn peer_goaway(&self) -> Option<u64> {
-    self.ctrl.goaway
+    self.ctrl.goaway.get()
   }
 
   /// Whether this connection takes no new requests because it is shutting down
@@ -3358,7 +3393,10 @@ where
   fn rejected_by_goaway(&self, id: StreamId) -> bool {
     !Ro::IS_CLIENT
       && is_client_bidi(id.get())
-      && self.local_goaway.is_some_and(|limit| id.get() >= limit)
+      && self
+        .local_goaway
+        .get()
+        .is_some_and(|limit| id.get() >= limit)
       && self.streams.get(id).is_none()
   }
 
@@ -4873,7 +4911,9 @@ where
       }
       return;
     }
-    if let Some(entry) = self.streams.get_mut(id) {
+    if Mo::IS_TUNNEL
+      && let Some(entry) = self.streams.get_mut(id)
+    {
       // The peer's `RESET_STREAM` ended its sending half (RFC 9000 §3.5): record it on
       // the retained tunnel entry (abandoned or live) so a later explicit `reset_stream`
       // emits only the local `RESET_STREAM` with no obsolete `STOP_SENDING` or tombstone.
@@ -5400,7 +5440,7 @@ where
       Phase::Closing if !self.setup_queued => return Err(Error::Closed),
       Phase::Handshaking | Phase::Open | Phase::Closing => {}
     }
-    if let Some(id) = self.local_goaway {
+    if let Some(id) = self.local_goaway.get() {
       return Ok(Some(id));
     }
     let id = if Ro::IS_CLIENT {
@@ -5410,7 +5450,10 @@ where
     } else {
       self.accept_bound
     };
-    self.local_goaway = Some(id);
+    let Some(encoded) = OptGoAwayId::some(id) else {
+      return Ok(None);
+    };
+    self.local_goaway = encoded;
     self.goaway_tx.arm(id);
     self.withdraw_unstarted_open_requests();
     Ok(Some(id))
@@ -5451,7 +5494,7 @@ where
       return Some(event);
     }
     if core::mem::take(&mut self.goaway_event_due) {
-      return self.ctrl.goaway.map(Event::GoAway);
+      return self.ctrl.goaway.get().map(Event::GoAway);
     }
     None
   }
@@ -6463,6 +6506,10 @@ const fn role_from_index(i: usize) -> Option<StreamRole> {
 }
 
 const _: () = assert!(TX_CAP > 16, "a transmit slot must hold a frame header");
+const _: () = assert!(
+  core::mem::size_of::<OptGoAwayId>() == 8,
+  "OptGoAwayId must fit in one 64-bit word"
+);
 
 #[cfg(all(test, any(feature = "std", feature = "alloc")))]
 mod tests;

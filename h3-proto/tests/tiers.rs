@@ -1659,8 +1659,17 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       saw_req4,
       "bare server must decode next request after abandoned retire"
     );
-    // Peer reset also recycles `req_seed` for stream 8.
+    // Peer reset recycles `req_seed` and parks `RESET_STREAM(H3_REQUEST_CANCELLED)`;
+    // once that cancellation drains, the single bare slot is free for stream 8.
     server.handle_stream_reset(s4, 0x010c);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s4,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    assert!(server.poll_transmit().is_none());
     let s8 = StreamId::new(8);
     server.provide_stream(StreamRole::Request, s8);
     let mut saw_req8 = false;

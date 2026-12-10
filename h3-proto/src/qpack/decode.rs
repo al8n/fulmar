@@ -208,10 +208,19 @@ fn materialize<'a>(
   match (name_src, value_src) {
     (Src::Huff { start: ns, len: nl }, Src::Huff { start: vs, len: vl }) => {
       // Decode name into the front of the scratch, value into the region after
-      // it, then split into two disjoint immutable slices.
+      // it, then split into two disjoint immutable slices. If name decoding
+      // exhausts `buf`, still wire-validate `value_bytes` (zero-byte output) so a
+      // Huffman wire error in the value is never masked by `QpackError::Buffer`.
       let name_bytes = huff_span(input, ns, nl)?;
       let value_bytes = huff_span(input, vs, vl)?;
-      let name_written = huffman::decode(name_bytes, buf)?;
+      let name_written = match huffman::decode(name_bytes, buf) {
+        Ok(n) => n,
+        Err(QpackError::Buffer(detail)) => match huffman::decode(value_bytes, &mut []) {
+          Ok(_) | Err(QpackError::Buffer(_)) => return Err(QpackError::Buffer(detail)),
+          Err(wire) => return Err(wire),
+        },
+        Err(wire) => return Err(wire),
+      };
       let (name_region, rest) = buf
         .split_at_mut_checked(name_written)
         .ok_or(QpackError::BadInteger)?;

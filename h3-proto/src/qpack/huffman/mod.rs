@@ -27,10 +27,15 @@ pub fn encoded_len(input: &[u8]) -> usize {
 /// Decodes a Huffman-coded byte string from `input` into `out`, returning the
 /// number of bytes written. Rejects the EOS symbol, padding longer than 7 bits,
 /// and non-all-ones padding (RFC 7541 §5.2), and an over-long unmatched code.
+///
+/// If `out` runs out of space, continues validating every remaining bit and
+/// padding without allocating so a wire Huffman violation is never masked by a
+/// local scratch-buffer limit (`QpackError::Buffer`).
 pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
   let mut acc: u32 = 0;
   let mut nbits: u32 = 0;
   let mut written: usize = 0;
+  let mut overflow = false;
   let mut node = HUFFMAN_ROOT;
   for &byte in input {
     for shift in (0..8u32).rev() {
@@ -47,12 +52,13 @@ pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
           if sym == 256 {
             return Err(QpackError::HuffmanEos);
           }
-          let out_len = out.len();
-          let slot = out
-            .get_mut(written)
-            .ok_or_else(|| BufferTooSmallDetail::new(written.saturating_add(1), out_len))?;
           // sym is 0..=255 here (256 handled above), so this conversion never fails.
-          *slot = u8::try_from(sym).map_err(|_| QpackError::HuffmanInvalid)?;
+          let decoded = u8::try_from(sym).map_err(|_| QpackError::HuffmanInvalid)?;
+          if let Some(slot) = out.get_mut(written) {
+            *slot = decoded;
+          } else {
+            overflow = true;
+          }
           written = written.saturating_add(1);
           node = HUFFMAN_ROOT;
           acc = 0;
@@ -68,6 +74,12 @@ pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
   }
   if nbits > 0 && acc.count_ones() != nbits {
     return Err(QpackError::HuffmanPadding);
+  }
+  if overflow {
+    return Err(QpackError::Buffer(BufferTooSmallDetail::new(
+      written,
+      out.len(),
+    )));
   }
   Ok(written)
 }

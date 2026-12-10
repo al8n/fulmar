@@ -2877,7 +2877,7 @@ where
     // entry, no RESET (it is already tombstoned/reset), no `tunnel_id`. The peer's
     // (or driver's) re-use of a spent id is refused here; `open_request` pre-checks the
     // same set and reports `StreamCreation`.
-    if self.reset_tombstones.contains(id) {
+    if self.reset_tombstones.contains(id) || self.pending_resets.contains(id) {
       return RequestRegister::Rejected;
     }
     // Idempotent re-provide of an already-registered LIVE request id: the entry (and
@@ -3140,6 +3140,37 @@ where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
+    let _ = self.reconcile_pending_resets_with_closing(None);
+  }
+
+  /// Reconciles any NOT-YET-RECONCILED entries in `pending_resets`, optionally
+  /// taking a `closing` stream ID whose peer just sent FIN or `RESET_STREAM`:
+  ///
+  /// 1. If `closing` already holds a reset tombstone, clear it FIRST (freeing a
+  ///    bare-tier tombstone slot before any other deferred reset inserts one) and
+  ///    clear any pending `STOP_SENDING` for `closing` (keeping `RESET_STREAM`).
+  /// 2. For each unreconciled deferred reset `id`: free its store slot, purge its
+  ///    queued transmits, and — unless `Some(id) == closing`, the entry's peer half
+  ///    already ended (`peer_closed || peer_fin_pending`), or `id` was rejected by
+  ///    our GOAWAY — record its reset tombstone. When `Some(id) == closing` or
+  ///    `peer_done`, clear any pending `STOP_SENDING` for `id` while preserving its
+  ///    queued `RESET_STREAM` and original error code.
+  ///
+  /// Returns `true` iff `closing` matched an already-tombstoned or just-reconciled
+  /// locally-reset request stream (so the peer-close callback absorbs it and returns).
+  fn reconcile_pending_resets_with_closing(&mut self, closing: Option<StreamId>) -> bool
+  where
+    TxBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    let mut closing_absorbed = false;
+    if let Some(cid) = closing
+      && self.reset_tombstones.contains(cid)
+    {
+      self.clear_reset_tombstone(cid);
+      self.pending_resets.clear_stop(cid);
+      closing_absorbed = true;
+    }
     // Snapshot and mark unreconciled ids first so the per-id `&mut self` store / ring /
     // tombstone calls below do not hold a borrow of `pending_resets`. At most
     // `RESET_CAP` ids; the aborts stay recorded for `poll_transmit` to emit.
@@ -3157,11 +3188,20 @@ where
       if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
         self.last_tx = LastTransmit::None;
       }
-      let peer_done = matches!(removed, Some(ref e) if e.peer_closed || e.peer_fin_pending);
+      let is_closing = closing == Some(id);
+      let peer_done =
+        is_closing || matches!(removed, Some(ref e) if e.peer_closed || e.peer_fin_pending);
+      if peer_done {
+        self.pending_resets.clear_stop(id);
+      }
+      if is_closing {
+        closing_absorbed = true;
+      }
       if !peer_done && !self.rejected_by_goaway(id) {
         self.tombstone_reset(id);
       }
     }
+    closing_absorbed
   }
 
   /// Records a reset BIDIRECTIONAL request `id` as a tombstone so its late buffered bytes
@@ -4386,29 +4426,14 @@ where
     if self.phase.is_failed() {
       return;
     }
-    // Reconcile any deferred stream-scoped reset FIRST (free the slot + queue the
-    // `RESET_STREAM` with its ORIGINAL code), so a stream a `Frames` carrier already
-    // condemned is gone from `streams` before the lookup below. Otherwise this would act
-    // on the still-present condemned entry — re-resetting it or pushing a spurious
-    // `Reset` — while its original reset is still queued (a duplicate / wrong-code abort
-    // on the wire). A stream reset does not fail the connection, so this runs live.
-    self.reconcile_pending_resets();
-    if self.phase.is_failed() {
-      return;
-    }
-    // A peer reset on a LOCALLY-reset BIDIRECTIONAL request id (we already reset /
-    // rejected it at capacity — tombstoning it; the peer now resets its side too, a
-    // double-close). The store entry is gone, so this is a definitive "stream fully
-    // closed" signal: a peer reset terminates the sending side, so no further late bytes
-    // will arrive on this id. Absorb it (no re-classification as a non-request close) and
-    // CLEAR the tombstone, keeping the set bounded. See `reset_tombstones`. (Only LOCAL
-    // resets tombstone — a peer reset is itself the close signal — so this fires for the
-    // local-then-peer double-close, not for a peer-only reset. `reconcile_pending_resets`
-    // above checks every condemned id; a DISTINCT id reset here does not touch this
-    // `id`'s tombstone.)
-    if self.reset_tombstones.contains(id) {
-      self.clear_reset_tombstone(id);
-      self.pending_resets.clear_stop(id);
+    // Reconcile any deferred stream-scoped reset FIRST while passing `Some(id)` so:
+    // - if `id` already holds a reset tombstone, its slot is freed BEFORE any other
+    //   deferred reset inserts a tombstone (preventing bare-tier overflow) and any
+    //   pending `STOP_SENDING` is cleared;
+    // - if `id` itself has an unreconciled deferred reset, it is freed and purged
+    //   WITHOUT creating a tombstone (peer RESET already ended the peer's send half),
+    //   suppressing `STOP_SENDING` while preserving `RESET_STREAM` and its original code.
+    if self.reconcile_pending_resets_with_closing(Some(id)) || self.phase.is_failed() {
       return;
     }
     // The peer reset a request stream we rejected after our GOAWAY: the peer's
@@ -4523,28 +4548,11 @@ where
     if self.phase.is_failed() {
       return;
     }
-    // Reconcile any deferred stream-scoped reset FIRST (free the slot + queue the
-    // `RESET_STREAM` with its ORIGINAL code), so a stream a `Frames` carrier already
-    // condemned is gone from `streams` before the lookup below. Otherwise a clean FIN
-    // would push `PeerClosed` on a condemned stream (or a malformed FIN would re-reset
-    // it with a different code) while its original reset is still queued — a duplicate
-    // abort / spurious event. A stream reset does not fail the connection, so this runs
-    // live; the condemned `id` then reads as unknown here (handled by the non-request
-    // fallthrough, which ignores it).
-    self.reconcile_pending_resets();
-    if self.phase.is_failed() {
-      return;
-    }
-    // A FIN on a just-reset BIDIRECTIONAL request id: the reset already removed the store
-    // entry and emitted the `RESET_STREAM`, so this FIN is the driver reporting the stream
-    // fully closed. Absorb it cleanly — no `PeerClosed` (the stream was reset, not
-    // gracefully half-closed), no error, no re-classification as a non-request close — and
-    // CLEAR the tombstone: with the stream closed there can be no further late bytes to
-    // absorb, so the set stays bounded to reset-but-not-yet-closed ids. See
-    // `reset_tombstones`.
-    if self.reset_tombstones.contains(id) {
-      self.clear_reset_tombstone(id);
-      self.pending_resets.clear_stop(id);
+    // Reconcile any deferred stream-scoped reset FIRST while passing `Some(id)` so an
+    // existing tombstone for `id` is freed before any other deferred reset inserts one,
+    // and an unreconciled deferred reset on `id` itself is finalized without creating a
+    // tombstone (suppressing `STOP_SENDING` while preserving `RESET_STREAM`).
+    if self.reconcile_pending_resets_with_closing(Some(id)) || self.phase.is_failed() {
       return;
     }
     // The FIN of a request stream rejected after our GOAWAY: the peer's sending half
@@ -4575,11 +4583,16 @@ where
       // request stream so a FIN on a critical stream below still fails; sits alongside
       // the `Failed` (above) and `peer_closed` guards.
       if abandoned {
-        if let Some(entry) = self.streams.get_mut(id) {
-          entry.peer_closed = true;
-        }
         if let Err(e) = fin {
+          if let Some(entry) = self.streams.get_mut(id) {
+            entry.peer_closed = true;
+          }
           self.fail_or_reset_stream(id, e);
+        } else if let Some(entry) = self.streams.get_mut(id) {
+          entry.peer_closed = true;
+          if !Mo::IS_TUNNEL && entry.send == SendState::Closed {
+            self.streams.remove(id);
+          }
         }
         return;
       }
@@ -5207,7 +5220,7 @@ where
     // wedging the stream). A reset id is single-use: refuse it until the tombstone
     // clears. (`reconcile_pending_resets` above also tombstoned any id a `Frames`
     // carrier just condemned, so a freshly-condemned id is fenced here too.)
-    if self.reset_tombstones.contains(id) {
+    if self.reset_tombstones.contains(id) || self.pending_resets.contains(id) {
       return Err(Error::Protocol(H3Error::StreamCreation));
     }
     // REJECT a duplicate / retried open of an already-tracked LIVE id BEFORE any

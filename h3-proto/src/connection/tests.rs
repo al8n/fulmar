@@ -11345,6 +11345,14 @@ fn oversized_headers_buffer_is_stream_scoped_in_general_mode() {
       code: H3Error::ExcessiveLoad.code()
     })
   );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
   assert!(!c.stream_is_gone(s0), "sibling stream s0 stays live");
 
   // Dropped-iterator path.
@@ -11366,6 +11374,14 @@ fn oversized_headers_buffer_is_stream_scoped_in_general_mode() {
       code: H3Error::ExcessiveLoad.code()
     })
   );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
   assert!(!c.stream_is_gone(s0), "sibling stream s0 stays live");
 }
 
@@ -11628,6 +11644,14 @@ fn invalid_qpack_static_index_fails_connection_while_small_scratch_resets_stream
       code: H3Error::ExcessiveLoad.code()
     })
   );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
   assert!(!c.stream_is_gone(s0));
 
   // Dropped-iterator path with tiny scratch.
@@ -11649,6 +11673,14 @@ fn invalid_qpack_static_index_fails_connection_while_small_scratch_resets_stream
       code: H3Error::ExcessiveLoad.code()
     })
   );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
   assert!(!c.stream_is_gone(s0));
 }
 
@@ -11831,6 +11863,14 @@ fn non_utf8_field_value_resets_only_stream_while_later_qpack_error_fails_connect
       code: H3Error::ExcessiveLoad.code()
     })
   );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
   assert!(!c.stream_is_gone(s0));
 
   // Dropped-iterator path: identical stream-scoped reset on `s4`.
@@ -11852,6 +11892,14 @@ fn non_utf8_field_value_resets_only_stream_while_later_qpack_error_fails_connect
       code: H3Error::ExcessiveLoad.code()
     })
   );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
   assert!(!c.stream_is_gone(s0));
 
   // Same non-UTF-8 line followed by out-of-range static index 99 (`0xff, 0x24`):
@@ -11976,4 +12024,191 @@ fn http_semantic_error_in_later_section_does_not_mask_trailing_qpack_error() {
     );
     assert!(h.client.poll_transmit().is_none());
   }
+}
+
+#[test]
+fn small_scratch_never_hides_huffman_wire_error_in_same_field() {
+  // Even with a 1-byte or 0-byte Huffman scratch buffer, a Huffman wire error
+  // (bad padding after output space runs out, or bad padding in the Huffman value after
+  // a valid Huffman name overflows scratch) must still fail the connection with
+  // `QPACK_DECOMPRESSION_FAILED` across initial headers, later responses, and trailers.
+  let s0 = StreamId::new(0);
+  // 6 'a's + bad trailing padding `10` (`0x8e` instead of `0x8f`).
+  let bad_pad_val_qpack: &[u8] = &[
+    0x00, 0x00, // prefix
+    0xd9, // :status: 200
+    0x25, b'x', b'-', b'b', b'a', b'd', // literal raw name
+    0x84, 0x18, 0xc6, 0x31, 0x8e, // Huffman value with bad padding
+  ];
+  // Valid Huffman name (6 'a's, overflows 1-byte scratch) + Huffman value with bad padding.
+  let huff_name_bad_val_qpack: &[u8] = &[
+    0x00, 0x00, // prefix
+    0xd9, // :status: 200
+    0x2c, 0x18, 0xc6, 0x31, 0x8f, // Huffman name (H=1, len=4)
+    0x84, 0x18, 0xc6, 0x31, 0x8e, // Huffman value with bad padding
+  ];
+
+  for qpack in [bad_pad_val_qpack, huff_name_bad_val_qpack] {
+    let frame = headers_frame_from_qpack(qpack);
+    for drop_only in [false, true] {
+      for scratch_len in [0usize, 1usize] {
+        let mut scratch = std::vec![0u8; scratch_len];
+        let mut c = general_client_after_peer_settings();
+        c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+        assert_eq!(drain_transmits(&mut c), 1);
+        {
+          let mut frames = c.handle_stream(s0, &frame, &mut scratch).expect("iterator");
+          if !drop_only {
+            assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+          }
+        }
+        assert!(c.is_failed());
+        assert_eq!(
+          c.poll_event(),
+          Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+        );
+        assert!(c.poll_transmit().is_none());
+      }
+    }
+  }
+
+  // Same check in a non-first trailing HEADERS section (deferred QPACK validation).
+  let bad_trailers = headers_frame_from_qpack(&[
+    0x00, 0x00, // prefix
+    0x2c, 0x18, 0xc6, 0x31, 0x8f, // Huffman name overflows 1-byte scratch
+    0x84, 0x18, 0xc6, 0x31, 0x8e, // Huffman value with bad padding
+  ]);
+  for drop_only in [false, true] {
+    let mut scratch = [0u8; 1];
+    let (mut h, bytes) = general_client_with_trailing(s0, &bad_trailers);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(s0, &bytes, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert!(matches!(frames.next(), Ok(Some(Frame::Data(_)))));
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(h.client.is_failed());
+    assert_eq!(
+      h.client.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(h.client.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn abandoned_general_stream_retires_on_clean_fin_when_send_closed() {
+  // Dropping `Frames` containing a valid bodyless final response marks a General stream
+  // abandoned; when local `finish` already closed the send half, clean peer FIN must
+  // retire the entry from the store without emitting any connection event.
+  let mut c = general_client_after_peer_settings();
+  let s0 = StreamId::new(0);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.finish(s0).expect("finish s0");
+  assert_eq!(drain_transmits(&mut c), 2);
+  let resp = request_headers_frame(&RESPONSE[..]);
+  let mut scratch = std::vec![0u8; 512];
+  {
+    let _frames = c.handle_stream(s0, &resp, &mut scratch).expect("iterator");
+  }
+  c.handle_stream_fin(s0);
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert!(c.poll_transmit().is_none());
+  assert!(
+    c.stream_is_gone(s0),
+    "abandoned General stream must retire once both halves are cleanly closed"
+  );
+  assert_eq!(c.reset_tombstone_count(), 0);
+}
+
+#[test]
+fn repeated_open_request_rejected_while_pending_reset_is_queued() {
+  // After a FIN-triggered `RequestIncomplete` reset (which skips tombstoning because peer
+  // FIN already arrived), repeating `open_request` on the same ID before polling the
+  // queued `RESET_STREAM` must be rejected with `StreamCreation` so fresh HEADERS are
+  // never enqueued behind the pending abort.
+  let mut c = general_client_after_peer_settings();
+  let s0 = StreamId::new(0);
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.handle_stream_fin(s0);
+  assert_eq!(
+    c.open_request(s0, &GET_REQUEST[..]),
+    Err(Error::Protocol(H3Error::StreamCreation))
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestIncomplete.code()
+    })
+  );
+  assert!(
+    c.poll_transmit().is_none(),
+    "no fresh HEADERS may follow the queued reset"
+  );
+}
+
+#[test]
+fn client_decoder_limit_after_finish_emits_reset_and_stop_sending() {
+  // When a General client has already finished its request and a response hits a local
+  // decoder limit during drop-drain, aborting both directions (`RESET_STREAM` then
+  // `STOP_SENDING`) stops the server's open response stream (RFC 9114 §4.1.1); a peer
+  // FIN before polling suppresses `STOP_SENDING`.
+  let non_utf8_resp = headers_frame_from_qpack(&[
+    0x00, 0x00, 0xd9, 0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff,
+  ]);
+  let mut scratch = std::vec![0u8; 512];
+  let s0 = StreamId::new(0);
+
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.finish(s0).expect("finish s0");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s0, &non_utf8_resp, &mut scratch)
+      .expect("iterator");
+  }
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s0,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Sibling: peer FIN before polling suppresses `StopSending`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.finish(s0).expect("finish s0");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s0, &non_utf8_resp, &mut scratch)
+      .expect("iterator");
+  }
+  c.handle_stream_fin(s0);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert_eq!(c.reset_tombstone_count(), 0);
 }

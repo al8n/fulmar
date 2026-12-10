@@ -234,18 +234,19 @@ impl PendingResets {
     out
   }
 
-  /// Records a deferred REQUIRED reset for `id` with `code` — a `RESET_STREAM` alone —
-  /// DEDUPED by id (FIRST code wins): a no-op returning `true` if `id` is already
-  /// recorded. Marked unreconciled so the next `&mut self` entry frees the stream slot,
-  /// purges its DATA, and tombstones `id` once. A full channel gives up a best-effort
-  /// GOAWAY rejection to make room. Returns `false` only when the channel is full of
-  /// distinct required aborts.
+  /// Records a deferred REQUIRED abort for `id` with `code` — `RESET_STREAM` followed by
+  /// `STOP_SENDING` (RFC 9114 §4.1.1) — DEDUPED by id (FIRST code wins): a no-op
+  /// returning `true` if `id` is already recorded. Marked unreconciled so the next
+  /// `&mut self` entry frees the stream slot, purges its DATA, and tombstones `id` once
+  /// (and suppresses `STOP_SENDING` if the peer's sending half has already ended via FIN
+  /// or RESET). A full channel gives up a best-effort GOAWAY rejection to make room.
+  /// Returns `false` only when the channel is full of distinct required aborts.
   pub(crate) fn record(&mut self, id: StreamId, code: u64) -> bool {
     self.insert(PendingReset {
       id,
       code,
       reset: true,
-      stop: false,
+      stop: true,
       best_effort: false,
       reconciled: false,
     })

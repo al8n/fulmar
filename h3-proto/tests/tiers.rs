@@ -1414,6 +1414,143 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     );
     assert!(client.poll_transmit().is_none());
   }
+
+  // Bare 2-slot General server with 4 occupied reset tombstones: peer FIN/RESET
+  // arriving before polling an unreconciled deferred reset must NEVER overflow the
+  // 4-slot bare tombstone table — neither when the closing stream IS the deferred-reset
+  // stream nor when it frees one of the 4 existing tombstones.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 2] = [StreamSlot::EMPTY, StreamSlot::EMPTY];
+    let mut server = BorrowedConnection::<Server, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    server.start().expect("start failed");
+    while server.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = server.handle_stream(StreamId::new(2), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    // Occupy all 4 bare tombstone slots (without closing them yet).
+    for i in 0..4u64 {
+      let tid = StreamId::new(i * 4);
+      server.provide_stream(StreamRole::Request, tid);
+      server.reset_stream(tid, H3Error::RequestCancelled.code());
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: tid,
+          code: H3Error::RequestCancelled.code()
+        })
+      );
+      assert!(server.poll_transmit().is_none());
+    }
+    // Case A: closing stream IS the unreconciled deferred-reset stream (stream 16).
+    let s16 = StreamId::new(16);
+    server.provide_stream(StreamRole::Request, s16);
+    {
+      let mut frames = server
+        .handle_stream(s16, &req_wire[..req_len], &mut scratch)
+        .expect("iterator");
+      assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+    }
+    server.handle_stream_fin(s16);
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s16,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert!(server.poll_transmit().is_none());
+
+    // Case B: closing stream IS one of the 4 existing tombstones (stream 0), freeing a
+    // slot before the unreconciled deferred reset (stream 20) inserts its tombstone.
+    let s20 = StreamId::new(20);
+    server.provide_stream(StreamRole::Request, s20);
+    {
+      let mut frames = server
+        .handle_stream(s20, &req_wire[..req_len], &mut scratch)
+        .expect("iterator");
+      assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+    }
+    server.handle_stream_reset(StreamId::new(0), 0x010c);
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s20,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::StopSending {
+        id: s20,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert!(server.poll_transmit().is_none());
+  }
+
+  // Bare 1-slot General client: dropping `Frames` on a valid bodyless 200 response
+  // after `finish` + clean peer FIN retires the slot so the next `open_request` succeeds.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let get: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      (":authority", "example.com"),
+    ];
+    let s0 = StreamId::new(0);
+    client.open_request(s0, get).expect("open s0");
+    client.finish(s0).expect("finish s0");
+    while client.poll_transmit().is_some() {}
+    // HEADERS frame (type 0x01, len 3): QPACK prefix 0x00 0x00 + `:status: 200` (0xd9).
+    let resp_200: &[u8] = &[0x01, 0x03, 0x00, 0x00, 0xd9];
+    {
+      let _frames = client
+        .handle_stream(s0, resp_200, &mut scratch)
+        .expect("iterator");
+    }
+    client.handle_stream_fin(s0);
+    assert_eq!(client.poll_event(), None);
+    assert!(client.poll_transmit().is_none());
+    // The 1-slot store retired `s0`, so opening `s4` succeeds cleanly.
+    assert_eq!(client.open_request(StreamId::new(4), get), Ok(()));
+  }
 }
 
 #[test]

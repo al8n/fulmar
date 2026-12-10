@@ -4966,6 +4966,39 @@ where
     self.resolve_non_request_close(id);
   }
 
+  /// Signal that the driver has completed local receive-side disposal for `id` after
+  /// acting on a [`StreamKind::StopSending`] transmit (for example calling Quinn's
+  /// `RecvStream::stop`) and draining or discarding any already-buffered inbound
+  /// bytes and callbacks for `id`.
+  ///
+  /// Clears `id`'s reset tombstone (across explicit [`reset_stream`](Self::reset_stream),
+  /// deferred stream-error resets, and capacity cancellations) so sequential local
+  /// cancellations reuse bounded tombstone capacity without waiting for a peer `FIN`
+  /// or `RESET_STREAM` that a stopped receive handle may never observe. Also clears
+  /// any unpolled `STOP_SENDING` for `id` (including server GOAWAY rejections) while
+  /// preserving any queued `RESET_STREAM` and its error code.
+  ///
+  /// The driver must not deliver further [`handle_stream`](Self::handle_stream) bytes
+  /// for `id` after calling this method; late bytes delivered *before* calling it
+  /// remain absorbed by the tombstone. Idempotent: a no-op once the connection is
+  /// `Failed`, on a live tracked stream, on an unknown or already-cleared `id`, or on
+  /// non-request streams.
+  pub fn handle_stream_stopped(&mut self, id: StreamId)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+    TxBuf: AsMut<[u8]>,
+  {
+    if self.phase.is_failed() {
+      return;
+    }
+    if self.reconcile_pending_resets_with_closing(Some(id)) || self.phase.is_failed() {
+      return;
+    }
+    if self.rejected_by_goaway(id) {
+      self.pending_resets.clear_stop(id);
+    }
+  }
+
   /// Signal the QUIC stream FIN for `id`. A no-op once the connection is `Failed`
   /// (terminal): a FIN is moot then, and surfacing anything — a `PeerClosed` or a
   /// second `ConnError` — would land ahead of the terminal `ConnError` and break

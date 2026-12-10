@@ -1973,6 +1973,143 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     );
     assert_eq!(client.poll_event(), None);
   }
+
+  // Bare 1-slot General server (with fixed `RESET_CAP = 4` tombstones): 8 sequential
+  // explicit `reset_stream` cancellations, 8 deferred carrier-error resets, and 8
+  // capacity cancellations each absorb pre-disposal late control-lookalike bytes and
+  // reclaim their tombstone on `handle_stream_stopped(id)` without hitting
+  // `H3_EXCESSIVE_LOAD`, leaving a live sibling request intact.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut server = BorrowedConnection::<Server, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    server.start().expect("start failed");
+    while server.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = server.handle_stream(StreamId::new(2), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let malformed_req: &[u8] = &[0x01, 0x03, 0x00, 0x00, 0xd9];
+    // Phase 1: 8 sequential explicit `reset_stream` calls (> RESET_CAP = 4).
+    for i in 0..8u64 {
+      let sid = StreamId::new(i * 4);
+      server.provide_stream(StreamRole::Request, sid);
+      server.reset_stream(sid, H3Error::RequestCancelled.code());
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: sid,
+          code: H3Error::RequestCancelled.code()
+        })
+      );
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::StopSending {
+          id: sid,
+          code: H3Error::RequestCancelled.code()
+        })
+      );
+      assert!(server.poll_transmit().is_none());
+      if let Ok(mut frames) = server.handle_stream(sid, settings, &mut scratch) {
+        assert!(frames.next().expect("late bytes absorbed").is_none());
+      } else {
+        panic!("tombstone must absorb late control-lookalike bytes before stop");
+      }
+      server.handle_stream_stopped(sid);
+      assert_eq!(server.poll_event(), None);
+    }
+    // Phase 2: 8 sequential deferred carrier-error resets (> RESET_CAP = 4).
+    for i in 8..16u64 {
+      let sid = StreamId::new(i * 4);
+      server.provide_stream(StreamRole::Request, sid);
+      {
+        let _frames = server
+          .handle_stream(sid, malformed_req, &mut scratch)
+          .expect("iterator");
+      }
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: sid,
+          code: H3Error::MessageError.code()
+        })
+      );
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::StopSending {
+          id: sid,
+          code: H3Error::MessageError.code()
+        })
+      );
+      assert!(server.poll_transmit().is_none());
+      if let Ok(mut frames) = server.handle_stream(sid, settings, &mut scratch) {
+        assert!(frames.next().expect("late bytes absorbed").is_none());
+      } else {
+        panic!("deferred reset tombstone must absorb late bytes before stop");
+      }
+      server.handle_stream_stopped(sid);
+      assert_eq!(server.poll_event(), None);
+    }
+    // Phase 3: occupy the single bare slot with `live`, then run 8 sequential capacity
+    // cancellations (> RESET_CAP = 4) reclaimed via `handle_stream_stopped`.
+    let live = StreamId::new(64);
+    server.provide_stream(StreamRole::Request, live);
+    for i in 17..25u64 {
+      let overflow = StreamId::new(i * 4);
+      server.provide_stream(StreamRole::Request, overflow);
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: overflow,
+          code: H3Error::RequestRejected.code()
+        })
+      );
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::StopSending {
+          id: overflow,
+          code: H3Error::RequestRejected.code()
+        })
+      );
+      assert!(server.poll_transmit().is_none());
+      if let Ok(mut frames) = server.handle_stream(overflow, settings, &mut scratch) {
+        assert!(frames.next().expect("late bytes absorbed").is_none());
+      } else {
+        panic!("capacity tombstone must absorb late bytes before stop");
+      }
+      server.handle_stream_stopped(overflow);
+      assert_eq!(server.poll_event(), None);
+    }
+    // Live slot `live` still decodes its request cleanly.
+    let mut saw_live = false;
+    {
+      let mut frames = server
+        .handle_stream(live, &req_wire[..req_len], &mut scratch)
+        .expect("live request stream");
+      while let Ok(Some(frame)) = frames.next() {
+        if matches!(frame, h3_proto::Frame::Request(_)) {
+          saw_live = true;
+        }
+      }
+    }
+    assert!(
+      saw_live,
+      "live bare stream must survive sequential stopped cancellations"
+    );
+    assert_eq!(server.poll_event(), None);
+  }
 }
 
 #[test]

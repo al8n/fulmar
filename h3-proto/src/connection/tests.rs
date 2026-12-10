@@ -13495,3 +13495,135 @@ fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
   );
   assert!(c.poll_transmit().is_none());
 }
+
+#[test]
+fn handle_stream_stopped_clears_tombstones_across_all_local_cancel_paths() {
+  // When a driver acts on `StreamKind::StopSending` (e.g. Quinn `RecvStream::stop`) and
+  // discards buffered inbound callbacks without expecting a peer FIN/RESET, calling
+  // `handle_stream_stopped(id)` must clear the stream's reset tombstone across explicit
+  // `reset_stream`, deferred carrier errors, and GOAWAY rejections, while late bytes
+  // delivered *before* `handle_stream_stopped` are still absorbed and live/critical
+  // streams are untouched.
+  let mut scratch = std::vec![0u8; 512];
+  let malformed_req = request_headers_frame(&[(":status", "200")][..]);
+  let control_lookalike = &[0x00u8, 0x04, 0x00];
+
+  // Path A: 8 sequential explicit `reset_stream` cancellations reuse tombstone capacity.
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..8u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    s.reset_stream(id, H3Error::ExcessiveLoad.code());
+    assert_eq!(s.reset_tombstone_count(), 1);
+    assert_eq!(
+      s.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert_eq!(
+      s.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::StopSending {
+        id,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert!(s.poll_transmit().is_none());
+    // Late bytes BEFORE `handle_stream_stopped` are still absorbed by the tombstone.
+    {
+      let mut frames = s
+        .handle_stream(id, control_lookalike, &mut scratch)
+        .expect("tombstone absorbs late bytes");
+      assert!(frames.next().expect("empty").is_none());
+    }
+    assert!(!s.is_failed());
+    s.handle_stream_stopped(id);
+    assert_eq!(s.reset_tombstone_count(), 0);
+    // Idempotent second call.
+    s.handle_stream_stopped(id);
+    assert!(!s.is_failed());
+  }
+
+  // Path B1: deferred carrier error, polled first, late bytes absorbed, then stopped.
+  let s_def1 = StreamId::new(100);
+  s.provide_stream(StreamRole::Request, s_def1);
+  {
+    let _frames = s
+      .handle_stream(s_def1, &malformed_req, &mut scratch)
+      .expect("iterator");
+  }
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s_def1,
+      code: H3Error::MessageError.code()
+    })
+  );
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s_def1,
+      code: H3Error::MessageError.code()
+    })
+  );
+  assert_eq!(s.reset_tombstone_count(), 1);
+  {
+    let mut frames = s
+      .handle_stream(s_def1, control_lookalike, &mut scratch)
+      .expect("tombstone absorbs late bytes");
+    assert!(frames.next().expect("empty").is_none());
+  }
+  s.handle_stream_stopped(s_def1);
+  assert_eq!(s.reset_tombstone_count(), 0);
+
+  // Path B2: deferred carrier error, `handle_stream_stopped` BEFORE polling transmits ->
+  // suppresses `StopSending` while preserving `ResetStream(MessageError)` and leaving no
+  // tombstone.
+  let s_def2 = StreamId::new(104);
+  s.provide_stream(StreamRole::Request, s_def2);
+  {
+    let _frames = s
+      .handle_stream(s_def2, &malformed_req, &mut scratch)
+      .expect("iterator");
+  }
+  s.handle_stream_stopped(s_def2);
+  assert_eq!(s.reset_tombstone_count(), 0);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s_def2,
+      code: H3Error::MessageError.code()
+    })
+  );
+  assert!(
+    s.poll_transmit().is_none(),
+    "StopSending suppressed once driver already reported local disposal"
+  );
+
+  // Path C: GOAWAY rejection — `handle_stream_stopped` clears pending `StopSending`
+  // while keeping `ResetStream(RequestRejected)`.
+  assert_eq!(s.goaway(), Ok(Some(108)));
+  let late = StreamId::new(108);
+  s.provide_stream(StreamRole::Request, late);
+  s.handle_stream_stopped(late);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: late,
+      code: H3Error::RequestRejected.code()
+    })
+  );
+  assert!(s.poll_transmit().is_none());
+
+  // Path D: live request stream and critical uni stream are untouched by stray
+  // `handle_stream_stopped` calls.
+  let live = StreamId::new(40);
+  let mut s2 = general_server_handshaking_with_peer_settings();
+  s2.provide_stream(StreamRole::Request, live);
+  s2.handle_stream_stopped(live);
+  s2.handle_stream_stopped(StreamId::new(3)); // peer control stream
+  assert!(!s2.is_failed());
+  assert!(!s2.stream_is_gone(live));
+  assert_eq!(s2.poll_event(), None);
+}

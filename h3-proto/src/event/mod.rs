@@ -115,10 +115,14 @@ pub enum StreamKind {
   /// [`ResetStream`](Self::ResetStream) it has empty [`bytes`](Transmit::bytes) and a
   /// `false` [`fin`](Transmit::fin); the driver issues `stop_sending(id, code)` (for
   /// example quinn's `RecvStream::stop`) instead of `write`. Emitted right after the
-  /// `ResetStream` for a request stream a server rejects after its GOAWAY, with
-  /// [`H3Error`](crate::error::H3Error)`::RequestRejected`, so both directions of the
-  /// unprocessed request are aborted (RFC 9114 §4.1.1) — a request still sending its
-  /// body is told to stop rather than only left unanswered.
+  /// `ResetStream` whenever both directions of a request stream are aborted while the
+  /// peer's sending half is still open (RFC 9114 §4.1.1) — including requests rejected
+  /// after our GOAWAY with [`H3Error`](crate::error::H3Error)`::RequestRejected`,
+  /// capacity cancellations, deferred stream-error resets, and explicit
+  /// `Connection::reset_stream` calls. Once the driver has applied `stop_sending` and
+  /// drained or discarded any buffered inbound bytes for `id`, it should call
+  /// `Connection::handle_stream_stopped` so any reset tombstone for `id` is released
+  /// without waiting for a peer `FIN` or `RESET_STREAM`.
   // Struct-like, so skipped by `Unwrap` / `TryUnwrap` for the reason `ResetStream` is.
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]

@@ -6328,9 +6328,9 @@ fn client_interim_then_fin_on_tunnel_is_request_incomplete_conn_error() {
 #[test]
 fn client_interim_then_fin_on_general_resets_stream() {
   // The SAME 103-then-FIN on a GENERAL client request stream is a STREAM error, not
-  // connection-fatal — a RESET_STREAM(RequestIncomplete) is emitted, the stream is freed,
-  // and the connection stays live (RFC 9114 §4.1.2). Routed through the existing
-  // `fail_or_reset` tunnel-vs-general split via `handle_stream_fin`'s `Err` arm.
+  // connection-fatal — RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` for servers, so a
+  // General client resets the incomplete response stream with `H3_MESSAGE_ERROR`, frees
+  // the stream, and keeps the connection live (RFC 9114 §4.1.2).
   let id = StreamId::new(0);
   let mut h = general_client_after_open(id); // general (non-tunnel) request stream
   let interim = request_headers_frame(&[(":status", "103")][..]);
@@ -6365,8 +6365,8 @@ fn client_interim_then_fin_on_general_resets_stream() {
     .kind();
   assert!(
     matches!(kind, StreamKind::ResetStream { id: rid, code }
-      if rid == id && code == H3Error::RequestIncomplete.code()),
-    "the incomplete message resets the stream with RequestIncomplete, got {kind:?}"
+      if rid == id && code == H3Error::MessageError.code()),
+    "the incomplete response resets the stream with MessageError, got {kind:?}"
   );
   assert!(h.client.stream_is_gone(id), "the reset stream is freed");
 }
@@ -11269,7 +11269,8 @@ fn misplaced_goaway_on_general_request_stream_fails_connection() {
 fn mid_frame_fin_on_general_stream_fails_connection() {
   // RFC 9114 §7.1: a clean FIN that truncates a frame requires a connection-level
   // H3_FRAME_ERROR in General mode on both roles (live and abandoned iterators), while
-  // a frame-boundary FIN before any HEADERS remains a stream-scoped RequestIncomplete.
+  // a frame-boundary FIN before any HEADERS remains a stream-scoped reset
+  // (`H3_REQUEST_INCOMPLETE` on servers, `H3_MESSAGE_ERROR` on clients).
   let mut scratch = std::vec![0u8; 512];
 
   // General client — mid-frame FIN inside a response HEADERS frame.
@@ -12149,10 +12150,11 @@ fn abandoned_general_stream_retires_on_clean_fin_when_send_closed() {
 
 #[test]
 fn repeated_open_request_rejected_while_pending_reset_is_queued() {
-  // After a FIN-triggered `RequestIncomplete` reset (which skips tombstoning because peer
-  // FIN already arrived), repeating `open_request` on the same ID before polling the
-  // queued `RESET_STREAM` must be rejected with `StreamCreation` so fresh HEADERS are
-  // never enqueued behind the pending abort.
+  // After a FIN-triggered incomplete-response reset (which skips tombstoning because
+  // peer FIN already arrived, and uses `H3_MESSAGE_ERROR` on a General client per
+  // RFC 9114 §8.1), repeating `open_request` on the same ID before polling the queued
+  // `RESET_STREAM` must be rejected with `StreamCreation` so fresh HEADERS are never
+  // enqueued behind the pending abort.
   let mut c = general_client_after_peer_settings();
   let s0 = StreamId::new(0);
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
@@ -12166,7 +12168,7 @@ fn repeated_open_request_rejected_while_pending_reset_is_queued() {
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
       id: s0,
-      code: H3Error::RequestIncomplete.code()
+      code: H3Error::MessageError.code()
     })
   );
   assert!(
@@ -13180,4 +13182,196 @@ fn open_with_returns_would_block_while_goaway_withdrawal_is_deferred() {
     "GOAWAY transmits while OpenRequest is withdrawn"
   );
   assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+}
+
+#[test]
+fn required_resets_and_peer_cancels_do_not_starve_goaway_or_sibling_data() {
+  // Sustained peer cancellations and inline required resets (plus a queued best-effort
+  // GOAWAY rejection) must yield a turn to ready GOAWAY and sibling response DATA after
+  // `RESET_SIGNAL_BURST` signals, without letting best-effort rejections steal the
+  // yielded turn or breaking FIFO / 1:1 alternation.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = std::vec![0u8; 512];
+  let app_id = StreamId::new(4);
+  let peer_ids = [
+    StreamId::new(8),
+    StreamId::new(12),
+    StreamId::new(16),
+    StreamId::new(20),
+    StreamId::new(24),
+  ];
+  for id in core::iter::once(app_id).chain(peer_ids) {
+    s.provide_stream(StreamRole::Request, id);
+    {
+      let mut frames = s.handle_stream(id, &get, &mut scratch).expect("request");
+      assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    }
+    s.send_response(id, &RESPONSE[..], true)
+      .expect("final response");
+    assert_eq!(drain_transmits(&mut s), 1);
+  }
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"must progress"))
+    .expect("queue sibling DATA");
+  assert_eq!(s.goaway(), Ok(Some(28)));
+  let late = StreamId::new(28);
+  s.provide_stream(StreamRole::Request, late);
+
+  s.reset_stream(app_id, H3Error::ExcessiveLoad.code());
+  s.handle_stream_reset(peer_ids[0], H3Error::RequestCancelled.code());
+  s.handle_stream_reset(peer_ids[1], H3Error::RequestCancelled.code());
+
+  let mut emitted = Vec::new();
+  for (step, next_peer) in [
+    (1usize, Some(peer_ids[2])),
+    (2, Some(peer_ids[3])),
+    (3, Some(peer_ids[4])),
+    (4, None),
+    (5, None),
+    (6, None),
+  ] {
+    let kind = s.poll_transmit().expect("work remains").kind();
+    emitted.push((step, kind));
+    if let Some(pid) = next_peer {
+      s.handle_stream_reset(pid, H3Error::RequestCancelled.code());
+    }
+  }
+  assert_eq!(
+    emitted,
+    std::vec![
+      (
+        1,
+        StreamKind::ResetStream {
+          id: app_id,
+          code: H3Error::ExcessiveLoad.code()
+        }
+      ),
+      (
+        2,
+        StreamKind::ResetStream {
+          id: peer_ids[0],
+          code: H3Error::RequestCancelled.code()
+        }
+      ),
+      (3, StreamKind::Existing(control)),
+      (
+        4,
+        StreamKind::StopSending {
+          id: app_id,
+          code: H3Error::ExcessiveLoad.code()
+        }
+      ),
+      (
+        5,
+        StreamKind::ResetStream {
+          id: peer_ids[1],
+          code: H3Error::RequestCancelled.code()
+        }
+      ),
+      (6, StreamKind::Existing(accepted)),
+    ],
+    "GOAWAY must emit at step 3 and sibling DATA at step 6 despite ongoing required resets"
+  );
+  let mut tail = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    tail.push(t.kind());
+  }
+  assert_eq!(
+    tail,
+    std::vec![
+      StreamKind::ResetStream {
+        id: peer_ids[2],
+        code: H3Error::RequestCancelled.code()
+      },
+      StreamKind::ResetStream {
+        id: peer_ids[3],
+        code: H3Error::RequestCancelled.code()
+      },
+      StreamKind::ResetStream {
+        id: peer_ids[4],
+        code: H3Error::RequestCancelled.code()
+      },
+      StreamKind::ResetStream {
+        id: late,
+        code: H3Error::RequestRejected.code()
+      },
+      StreamKind::StopSending {
+        id: late,
+        code: H3Error::RequestRejected.code()
+      },
+    ],
+    "remaining peer cancellations drain in FIFO order ahead of best-effort rejection"
+  );
+  assert!(!s.is_failed());
+  assert_eq!(s.reset_tombstone_count(), 1);
+}
+
+#[test]
+fn general_client_incomplete_response_fin_emits_message_error() {
+  // RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` (0x010d) for servers: a General
+  // client whose server closes the response stream before any final response HEADERS
+  // (either before any HEADERS or after only an unpolled interim 1xx) must reset the
+  // stream with `H3_MESSAGE_ERROR` (0x010e) while leaving the connection live and
+  // creating no tombstones. A General server still resets incomplete requests with
+  // `H3_REQUEST_INCOMPLETE`.
+  let mut scratch = std::vec![0u8; 512];
+  let s0 = StreamId::new(0);
+
+  // Case 1: General client FIN before any response HEADERS.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.handle_stream_fin(s0);
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(c.reset_tombstone_count(), 0);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::MessageError.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(c.stream_is_gone(s0));
+
+  // Case 2: General client drops iterator over an interim 103 response, then FIN.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  let interim = request_headers_frame(&[(":status", "103")][..]);
+  {
+    let _frames = c
+      .handle_stream(s0, &interim, &mut scratch)
+      .expect("interim iterator");
+  }
+  c.handle_stream_fin(s0);
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(c.reset_tombstone_count(), 0);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::MessageError.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert!(c.stream_is_gone(s0));
+
+  // Case 3: General server still resets incomplete requests with `H3_REQUEST_INCOMPLETE`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, s0);
+  s.handle_stream_fin(s0);
+  assert!(!s.is_failed());
+  assert_eq!(s.poll_event(), None);
+  assert_eq!(s.reset_tombstone_count(), 0);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestIncomplete.code()
+    })
+  );
+  assert!(s.poll_transmit().is_none());
 }

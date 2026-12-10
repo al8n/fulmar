@@ -2101,10 +2101,11 @@ enum SendGuard<T> {
   Proceed(T),
 }
 
-/// Maximum consecutive best-effort GOAWAY rejection signals (`RESET_STREAM` /
-/// `STOP_SENDING`) emitted before yielding a turn to GOAWAY or the byte ring when
-/// either has work ready (one complete rejection pair).
-const BEST_EFFORT_BURST: u8 = 2;
+/// Maximum consecutive stream-abort control signals (`RESET_STREAM` / `STOP_SENDING`
+/// from required resets, parked peer-reset cancellations, or best-effort GOAWAY
+/// rejections) emitted before yielding a turn to GOAWAY or the byte ring when either
+/// has work ready (one complete reset+stop pair).
+const RESET_SIGNAL_BURST: u8 = 2;
 
 /// Which transmit source the most recent [`Connection::poll_transmit`] lent, so
 /// [`Connection::consume_transmit`] and the next `poll_transmit`'s implicit
@@ -2414,10 +2415,9 @@ pub struct Connection<
   /// [`consume_transmit`](Self::consume_transmit) and implicit acknowledgment apply
   /// only to that transmit.
   last_tx: LastTransmit,
-  /// Consecutive best-effort GOAWAY rejection signals emitted since the last
-  /// control-stream GOAWAY or byte-ring transmit, bounded at [`BEST_EFFORT_BURST`]
-  /// while either has work ready.
-  best_effort_streak: u8,
+  /// Consecutive stream-abort control signals emitted while GOAWAY or the byte ring
+  /// had work ready, bounded at [`RESET_SIGNAL_BURST`] before yielding a turn.
+  reset_signal_streak: u8,
   /// An [`Event::GoAway`] is owed for the peer's current GOAWAY identifier (kept in
   /// `ctrl`): set when a GOAWAY sets or lowers it, cleared when
   /// [`poll_event`](Self::poll_event) delivers it. A flag rather than a queued event,
@@ -2676,7 +2676,7 @@ where
       local_goaway: None,
       goaway_tx: GoAwayTx::new(),
       last_tx: LastTransmit::None,
-      best_effort_streak: 0,
+      reset_signal_streak: 0,
       goaway_event_due: false,
       accept_bound: 0,
       request_ids_spent: false,
@@ -3214,10 +3214,27 @@ where
     Some(RemovedStream { peer_open })
   }
 
+  /// Removes the stream at stable slot `idx` in O(1), recycling its seeded HEADERS
+  /// accumulator buffer back into `req_seed` if owned and clearing `tunnel_id` if it
+  /// matched the removed stream.
+  fn remove_stream_at(&mut self, idx: usize) {
+    let Some((id, entry)) = self.streams.remove_at(idx, StoreToken::new()) else {
+      return;
+    };
+    if entry.seeded
+      && let Some(buf) = entry.fsm.into_buffer()
+    {
+      self.req_seed = Some(buf);
+    }
+    if self.tunnel_id == Some(id) {
+      self.tunnel_id = None;
+    }
+  }
+
   /// Schedules a local `RESET_STREAM(H3_REQUEST_CANCELLED)` (without `STOP_SENDING` or a
-  /// tombstone) for a peer-reset `General` stream `id` whose local send half had not yet
-  /// finished on the wire, immediately recycling any seeded HEADERS buffer (and dropping
-  /// any unseeded recv buffer).
+  /// tombstone) for a peer-reset `General` stream `id` at already-resolved stable slot
+  /// `idx` whose local send half had not yet finished on the wire, immediately recycling
+  /// any seeded HEADERS buffer (and dropping any unseeded recv buffer).
   ///
   /// Kept strictly separate from `pending_resets` on every storage tier so peer
   /// cancellations never occupy the bounded inline slots required by application
@@ -3226,18 +3243,15 @@ where
   /// counted against `streams` until emitted (matching RFC 9000 §4.6 with no secondary
   /// heap queue), and links its stable 1-based slot index onto the FIFO
   /// `cancel_head`..`cancel_tail` list for O(1) direct removal in `poll_transmit`.
-  fn schedule_peer_reset_cancel(&mut self, id: StreamId) {
+  fn schedule_peer_reset_cancel(&mut self, id: StreamId, idx: usize) {
     if self.pending_resets.contains(id) {
-      self.remove_stream(id);
-      if self.tunnel_id == Some(id) {
-        self.tunnel_id = None;
-      }
+      self.remove_stream_at(idx);
       return;
     }
-    let Some((idx, entry)) = self.streams.get_mut_indexed(id, StoreToken::new()) else {
+    let Some(slot_tag) = idx.checked_add(1).and_then(core::num::NonZeroUsize::new) else {
       return;
     };
-    let Some(slot_tag) = idx.checked_add(1).and_then(core::num::NonZeroUsize::new) else {
+    let Some(entry) = self.streams.get_at_mut(idx, StoreToken::new()) else {
       return;
     };
     let reclaimed = entry.fsm.replace_with_cancel(None);
@@ -3279,6 +3293,43 @@ where
       self.tunnel_id = None;
     }
     Some(id)
+  }
+
+  /// Pops the next required stream-abort signal (`RESET_STREAM` or `STOP_SENDING`) from
+  /// `pending_resets` (required entries) or the peer-cancellation list, strictly FIFO
+  /// within each channel and alternating 1:1 when both have work ready.
+  fn pop_required_reset(&mut self) -> Option<StreamKind> {
+    let has_inline_req = self.pending_resets.has_required();
+    let has_peer_cancel = self.has_peer_cancel();
+    if !has_inline_req && !has_peer_cancel {
+      return None;
+    }
+    let take_peer = has_peer_cancel && (!has_inline_req || self.prefer_peer_cancel);
+    if has_inline_req && has_peer_cancel {
+      self.prefer_peer_cancel = !self.prefer_peer_cancel;
+    }
+    if take_peer {
+      self.take_peer_cancel().map(|id| StreamKind::ResetStream {
+        id,
+        code: H3Error::RequestCancelled.code(),
+      })
+    } else {
+      self.pending_resets.pop_required()
+    }
+  }
+
+  /// Maps a request-stream FIN error to the wire error code permitted for this role and
+  /// mode: RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` (`0x010d`) for servers whose
+  /// client ended the request stream before a complete request arrived, so a `General`
+  /// client whose server ended the stream before a final response resets with
+  /// `H3_MESSAGE_ERROR` (`0x010e`). Mid-frame truncation stays `H3_FRAME_ERROR`, and
+  /// `Tunnel` connections retain their connection-fatal `ConnError` mapping.
+  const fn map_stream_fin_error(error: H3Error) -> H3Error {
+    if !Mo::IS_TUNNEL && Ro::IS_CLIENT && matches!(error, H3Error::RequestIncomplete) {
+      H3Error::MessageError
+    } else {
+      error
+    }
   }
 
   /// Error code for a local `StreamStore` capacity overflow: RFC 9114 §4.1.1 reserves
@@ -4778,7 +4829,7 @@ where
       return;
     }
     if !Mo::IS_TUNNEL
-      && let Some(entry) = self.streams.get(id)
+      && let Some((idx, entry)) = self.streams.get_mut_indexed(id, StoreToken::new())
     {
       if entry.is_cancel_pending() {
         return;
@@ -4796,14 +4847,11 @@ where
         && !is_client_request_abort_code(code)
         && (observed || send != SendState::Idle)
       {
-        if send == SendState::Closed {
-          self.remove_stream(id);
-          if self.tunnel_id == Some(id) {
-            self.tunnel_id = None;
-          }
-        } else if let Some(entry) = self.streams.get_mut(id) {
+        if send != SendState::Closed {
           entry.peer_closed = true;
+          return;
         }
+        self.remove_stream_at(idx);
         return;
       }
       // Otherwise the peer aborted the stream: purge any queued same-stream transmits
@@ -4819,12 +4867,9 @@ where
         self.last_tx = LastTransmit::None;
       }
       if send_open || purged {
-        self.schedule_peer_reset_cancel(id);
+        self.schedule_peer_reset_cancel(id, idx);
       } else {
-        self.remove_stream(id);
-        if self.tunnel_id == Some(id) {
-          self.tunnel_id = None;
-        }
+        self.remove_stream_at(idx);
       }
       return;
     }
@@ -4879,12 +4924,14 @@ where
   ///       also closed (a full close);
   ///   - a malformed FIN — at a frame boundary while the leading message is still
   ///     incomplete (no HEADERS, or only interim 1xx leading sections —
-  ///     [`H3Error::RequestIncomplete`], RFC 9114 §8.1) or mid-frame
-  ///     ([`H3Error::FrameError`], RFC 9114 §7.1) — is scoped by whether the connection is
-  ///     a CONNECT tunnel (the `Mode` marker `Mo::IS_TUNNEL`): on a tunnel it is
-  ///     connection-fatal ([`Event::ConnError`], terminal); on a **general** connection
-  ///     it is a stream-scoped reset (free the slot + a `RESET_STREAM` transmit,
-  ///     RFC 9114 §4.1.2) that leaves the connection live.
+  ///     [`H3Error::RequestIncomplete`] for servers, [`H3Error::MessageError`] on a
+  ///     general client since RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` for
+  ///     servers) or mid-frame ([`H3Error::FrameError`], RFC 9114 §7.1, connection-fatal
+  ///     on both modes) — is scoped by whether the connection is a CONNECT tunnel (the
+  ///     `Mode` marker `Mo::IS_TUNNEL`): on a tunnel it is connection-fatal
+  ///     ([`Event::ConnError`], terminal); on a **general** connection a frame-boundary
+  ///     incomplete message is a stream-scoped reset (free the slot + a `RESET_STREAM`
+  ///     transmit, RFC 9114 §4.1.2) that leaves the connection live.
   /// - **An outbound critical stream** (control or QPACK encoder/decoder we
   ///   opened, tracked in `roles`): closing it is
   ///   [`Event::ConnError`]`(`[`H3Error::ClosedCriticalStream`]`)` (RFC 9114
@@ -4959,7 +5006,7 @@ where
           if let Some(entry) = self.streams.get_mut(id) {
             entry.peer_closed = true;
           }
-          self.fail_or_reset_stream(id, e);
+          self.fail_or_reset_stream(id, Self::map_stream_fin_error(e));
         } else {
           let mut retire = false;
           let mut abort_idle_server = false;
@@ -5058,7 +5105,8 @@ where
           }
         }
         // A FIN with no completed leading message — before any HEADERS or after ONLY
-        // interim 1xx leading sections (`RequestIncomplete`) — or mid-frame
+        // interim 1xx leading sections (`RequestIncomplete` for servers, mapped to
+        // `MessageError` on a General client per RFC 9114 §8.1) — or mid-frame
         // (`FrameError`), scoped by `Mo::IS_TUNNEL`: connection-fatal on the tunnel (make
         // it terminal so a later send is rejected, signalled once), a stream-scoped reset
         // on a general connection (RFC 9114 §4.1.2 — free + `RESET_STREAM`, connection live).
@@ -5066,7 +5114,7 @@ where
           if let Some(entry) = self.streams.get_mut(id) {
             entry.peer_closed = true;
           }
-          self.fail_or_reset_stream(id, e);
+          self.fail_or_reset_stream(id, Self::map_stream_fin_error(e));
         }
       }
       return;
@@ -5159,9 +5207,11 @@ where
   /// Reset ordering & LIVENESS: a stream reset is a per-stream control SIGNAL, not
   /// bytes. Pending `RESET_STREAM` aborts — and the `STOP_SENDING` that follows one for
   /// a request rejected after our GOAWAY — come from the dedicated reset channel and are
-  /// emitted FIRST — one per call, BEFORE the byte ring — and unconditionally: an abort
-  /// is never gated by ring slot capacity, so `poll_transmit` can ALWAYS emit a recorded
-  /// abort and can NEVER return `None` while one is pending. This dissolves the whole
+  /// emitted FIRST, one per call, in bounded bursts before yielding a turn to ready
+  /// GOAWAY or byte-ring traffic so sustained cancellations cannot starve live streams
+  /// or shutdown, and unconditionally when nothing else is ready: an abort is never
+  /// gated by ring slot capacity, so `poll_transmit` can ALWAYS emit a recorded abort
+  /// and can NEVER return `None` while one is pending. This dissolves the whole
   /// reset-stranding class (a full ring, tombstone ordering, a held front transmit) by
   /// construction. The stream's stale queued DATA was already purged from the ring when
   /// the reset was recorded (and re-asserted by the reconcile below), so the abort
@@ -5204,44 +5254,10 @@ where
     // deferred close FIN so ring availability is current before scheduling below.
     self.tx.reclaim_tombstones();
     self.try_send_fin();
-    // Required stream aborts (`pending_resets` and the separate peer-cancellation
-    // channel) always take priority over best-effort rejections, GOAWAY, and byte-ring
-    // traffic. Both channels are strictly FIFO internally; when both are non-empty,
-    // strictly alternate 1:1 via `prefer_peer_cancel` so steady arrivals in one channel
-    // can never starve older entries in the other.
-    let has_inline_req = self.pending_resets.has_required();
-    let has_peer_cancel = self.has_peer_cancel();
-    if has_inline_req || has_peer_cancel {
-      let take_peer = has_peer_cancel && (!has_inline_req || self.prefer_peer_cancel);
-      if has_inline_req && has_peer_cancel {
-        self.prefer_peer_cancel = !self.prefer_peer_cancel;
-      }
-      let kind = if take_peer {
-        self.take_peer_cancel().map(|id| StreamKind::ResetStream {
-          id,
-          code: H3Error::RequestCancelled.code(),
-        })
-      } else {
-        self.pending_resets.pop_required()
-      };
-      if let Some(kind) = kind {
-        self.last_tx = LastTransmit::Signal;
-        return Some(Transmit::new(kind, &[], false));
-      }
-    }
     let control = self.control_out_id();
     let goaway_ready =
       control.is_some() && self.goaway_tx.is_pending() && !self.tx.has_control_setup();
     let ring_ready = self.tx.has_live();
-    // Bound consecutive best-effort GOAWAY rejection signals so a steady arrival of
-    // late requests cannot starve GOAWAY or writable accepted streams.
-    if self.best_effort_streak < BEST_EFFORT_BURST
-      && let Some(kind) = self.pending_resets.pop_best_effort()
-    {
-      self.best_effort_streak = self.best_effort_streak.saturating_add(1);
-      self.last_tx = LastTransmit::Signal;
-      return Some(Transmit::new(kind, &[], false));
-    }
     // Schedule GOAWAY independently of blocked request streams once our control stream's
     // leading SETTINGS have drained. Let unstalled setup transmits finish first, and if
     // GOAWAY itself stalled with `consume_transmit(0)`, give the byte ring a turn before
@@ -5249,25 +5265,48 @@ where
     let run_goaway = goaway_ready
       && (!self.goaway_tx.is_stalled() || !ring_ready)
       && !self.tx.front_is_unstalled_setup();
+    let data_or_goaway_ready = run_goaway || ring_ready;
+    // Stream-abort signals (required resets and peer cancellations first, then
+    // best-effort GOAWAY rejections) take priority over GOAWAY and byte-ring traffic in
+    // bounded bursts (`RESET_SIGNAL_BURST`) while either has work ready so sustained
+    // resets cannot starve GOAWAY or writable streams. Required channels are strictly
+    // FIFO internally and alternate 1:1 via `prefer_peer_cancel`.
+    if self.reset_signal_streak < RESET_SIGNAL_BURST || !data_or_goaway_ready {
+      let signal = self
+        .pop_required_reset()
+        .or_else(|| self.pending_resets.pop_best_effort());
+      if let Some(kind) = signal {
+        self.reset_signal_streak = if data_or_goaway_ready {
+          self.reset_signal_streak.saturating_add(1)
+        } else {
+          0
+        };
+        self.last_tx = LastTransmit::Signal;
+        return Some(Transmit::new(kind, &[], false));
+      }
+    }
     if run_goaway && let Some(control) = control {
-      self.best_effort_streak = 0;
+      self.reset_signal_streak = 0;
       self.last_tx = LastTransmit::GoAway;
       return self.goaway_tx.poll(control);
     }
     if ring_ready {
-      self.best_effort_streak = 0;
+      self.reset_signal_streak = 0;
       self.goaway_tx.clear_stall();
       self.last_tx = LastTransmit::Ring;
       return self.tx.poll();
     }
-    // Nothing else is ready: drain any remaining best-effort rejection signals so
+    // Nothing else is ready: drain any remaining signal (required before best-effort) so
     // `poll_transmit` never reports idle while one is pending.
-    if let Some(kind) = self.pending_resets.pop_best_effort() {
-      self.best_effort_streak = 1;
+    if let Some(kind) = self
+      .pop_required_reset()
+      .or_else(|| self.pending_resets.pop_best_effort())
+    {
+      self.reset_signal_streak = 0;
       self.last_tx = LastTransmit::Signal;
       return Some(Transmit::new(kind, &[], false));
     }
-    self.best_effort_streak = 0;
+    self.reset_signal_streak = 0;
     None
   }
 

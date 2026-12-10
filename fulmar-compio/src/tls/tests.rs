@@ -1,3 +1,5 @@
+use std::sync::Barrier;
+
 use super::*;
 
 /// A provider's cipher suites, by identifier and in preference order.
@@ -60,4 +62,153 @@ fn both_provider_features_choose_aws_lc_rs() {
     "the control: the groups tell aws-lc-rs from ring"
   );
   assert_eq!(kx_groups(chosen), kx_groups(&aws_lc_rs));
+}
+
+// Concurrent calls to `default_client_config` build the configuration once and
+// hand every caller the same cached `Arc`.
+#[test]
+fn concurrent_first_calls_build_the_default_config_once() {
+  const THREADS: usize = 8;
+  let barrier = Barrier::new(THREADS);
+  let configs: Vec<Arc<ClientConfig>> = std::thread::scope(|scope| {
+    let handles: Vec<_> = (0..THREADS)
+      .map(|_| {
+        scope.spawn(|| {
+          barrier.wait();
+          default_client_config().expect("the default configuration builds")
+        })
+      })
+      .collect();
+    handles
+      .into_iter()
+      .map(|handle| handle.join().expect("worker thread did not panic"))
+      .collect()
+  });
+
+  let cached = default_client_config().expect("the default configuration builds");
+  assert_eq!(
+    BUILD_COUNT.load(Ordering::SeqCst),
+    1,
+    "default_client_config built the configuration more than once"
+  );
+  for config in &configs {
+    assert!(
+      Arc::ptr_eq(config, &cached),
+      "a concurrent caller received a distinct ClientConfig"
+    );
+  }
+}
+
+// On a cold `ConfigCache`, 8 threads released together still invoke the
+// builder exactly once and all receive clones of the same `Arc`.
+#[test]
+fn cold_cache_serializes_concurrent_misses() {
+  const THREADS: usize = 8;
+  let cache = ConfigCache::new();
+  let builds = AtomicUsize::new(0);
+  let barrier = Barrier::new(THREADS);
+  let configs: Vec<Arc<ClientConfig>> = std::thread::scope(|scope| {
+    let handles: Vec<_> = (0..THREADS)
+      .map(|_| {
+        scope.spawn(|| {
+          barrier.wait();
+          cache
+            .get_or_try_init(|| {
+              builds.fetch_add(1, Ordering::SeqCst);
+              build_client_config()
+            })
+            .expect("the default configuration builds")
+        })
+      })
+      .collect();
+    handles
+      .into_iter()
+      .map(|handle| handle.join().expect("worker thread did not panic"))
+      .collect()
+  });
+
+  let cached = cache
+    .get_or_try_init(|| unreachable!("hit path must not rebuild"))
+    .expect("the cached configuration is returned on hits");
+  assert_eq!(
+    builds.load(Ordering::SeqCst),
+    1,
+    "a cold cache built the configuration more than once under contention"
+  );
+  for config in &configs {
+    assert!(
+      Arc::ptr_eq(config, &cached),
+      "a concurrent caller received a distinct ClientConfig"
+    );
+  }
+}
+
+// A failed build surfaces its `rustls::Error` and leaves the cache empty so
+// a later call retries rather than caching the failure.
+#[test]
+fn failed_build_leaves_cache_empty_for_retry() {
+  let cache = ConfigCache::new();
+  let attempts = AtomicUsize::new(0);
+
+  let err = cache
+    .get_or_try_init(|| {
+      attempts.fetch_add(1, Ordering::SeqCst);
+      Err(rustls::Error::General("simulated provider error".into()))
+    })
+    .expect_err("a failing build returns its rustls error");
+  assert_eq!(
+    err,
+    rustls::Error::General("simulated provider error".into())
+  );
+  assert!(
+    cache.config.get().is_none(),
+    "a failed build must not populate the cache"
+  );
+
+  let built = cache
+    .get_or_try_init(|| {
+      attempts.fetch_add(1, Ordering::SeqCst);
+      build_client_config()
+    })
+    .expect("a retry after failure builds and caches the configuration");
+  let cached = cache
+    .get_or_try_init(|| unreachable!("hit path must not rebuild"))
+    .expect("the cached configuration is returned on hits");
+  assert_eq!(attempts.load(Ordering::SeqCst), 2);
+  assert!(Arc::ptr_eq(&built, &cached));
+}
+
+// A panic while building poisons the miss-path mutex without populating the
+// cache; the next caller recovers the lock without panicking and builds.
+#[test]
+fn poisoned_init_lock_recovers_and_retries() {
+  let cache = ConfigCache::new();
+
+  let panicked = std::thread::scope(|scope| {
+    scope
+      .spawn(|| {
+        let _ = cache.get_or_try_init(|| panic!("simulated build panic"));
+      })
+      .join()
+  });
+  assert!(
+    panicked.is_err(),
+    "the precondition: the first build panicked"
+  );
+  assert!(
+    cache.init.is_poisoned(),
+    "the precondition: the init mutex is poisoned"
+  );
+  assert!(
+    cache.config.get().is_none(),
+    "a panicking build must not populate the cache"
+  );
+
+  let built = cache
+    .get_or_try_init(build_client_config)
+    .expect("a poisoned init lock is recovered without panicking");
+  let cached = cache
+    .get_or_try_init(|| unreachable!("hit path must not rebuild"))
+    .expect("subsequent calls hit the cached configuration");
+  assert!(Arc::ptr_eq(&built, &cached));
 }

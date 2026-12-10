@@ -2,9 +2,15 @@
 //! crypto provider this crate chooses itself, and one configuration per
 //! process.
 
-use std::sync::{Arc, OnceLock};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use rustls::{ClientConfig, RootCertStore, crypto::CryptoProvider};
+
+/// Counts builds of [`default_client_config`] in unit tests.
+#[cfg(test)]
+static BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// A connector over [`default_client_config`], for `connect` when the options
 /// carry none.
@@ -24,10 +30,12 @@ pub(crate) fn default_tls_connector() -> std::io::Result<futures_rustls::TlsConn
 /// connector: the webpki (Mozilla) roots, with no read of the platform
 /// certificate store, over the crypto provider [`provider`] chooses.
 ///
-/// Built by the first call and handed out as clones of one `Arc` after it.
+/// Built once on the first call and handed out as clones of one `Arc` after it.
 /// Sharing one configuration shares its in-memory session store (rustls's
-/// default), so TLS 1.3 resumption works across reconnects. It also fixes the
-/// provider at the first call: a process default installed after it is not
+/// default), so TLS 1.3 resumption works across reconnects. The cache belongs
+/// to this crate: a process that uses both `fulmar-reactor` and
+/// `fulmar-compio` holds two configs and two TLS session stores. It also fixes
+/// the provider at the first call: a process default installed after it is not
 /// picked up. A caller that wants isolated sessions or another provider passes
 /// its own connector through
 /// [`ClientOptions::with_tls_connector`](crate::ClientOptions::with_tls_connector).
@@ -39,14 +47,50 @@ pub(crate) fn default_tls_connector() -> std::io::Result<futures_rustls::TlsConn
 /// compiles in fails that way; a process default the application installed
 /// can. A failure is not cached, so the next call builds again.
 pub(crate) fn default_client_config() -> Result<Arc<ClientConfig>, rustls::Error> {
-  static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-  if let Some(config) = CONFIG.get() {
-    return Ok(Arc::clone(config));
+  static CACHE: ConfigCache = ConfigCache::new();
+  CACHE.get_or_try_init(build_default_client_config)
+}
+
+/// Process-local cache for the default [`ClientConfig`]: lock-free on hits,
+/// serialized on misses so concurrent first connections build at most once,
+/// and unpopulated on build failure so a later call retries.
+struct ConfigCache {
+  config: OnceLock<Arc<ClientConfig>>,
+  init: Mutex<()>,
+}
+
+impl ConfigCache {
+  const fn new() -> Self {
+    Self {
+      config: OnceLock::new(),
+      init: Mutex::new(()),
+    }
   }
-  let built = Arc::new(build_client_config()?);
-  // Two first calls can race and both build. The first to store wins, and the
-  // other hands out the stored one too, so every caller shares one.
-  Ok(Arc::clone(CONFIG.get_or_init(|| built)))
+
+  fn get_or_try_init<F>(&self, build: F) -> Result<Arc<ClientConfig>, rustls::Error>
+  where
+    F: FnOnce() -> Result<ClientConfig, rustls::Error>,
+  {
+    if let Some(config) = self.config.get() {
+      return Ok(Arc::clone(config));
+    }
+    // Serialize cache misses so concurrent first connections do not build
+    // twice; the hit path above stays lock-free. The mutex guards no mutable
+    // state of its own, so a poisoned lock is recovered without panicking and
+    // an unwinding build leaves `config` empty for the next caller.
+    let _guard = self.init.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(config) = self.config.get() {
+      return Ok(Arc::clone(config));
+    }
+    let built = Arc::new(build()?);
+    Ok(Arc::clone(self.config.get_or_init(|| built)))
+  }
+}
+
+fn build_default_client_config() -> Result<ClientConfig, rustls::Error> {
+  #[cfg(test)]
+  BUILD_COUNT.fetch_add(1, Ordering::SeqCst);
+  build_client_config()
 }
 
 fn build_client_config() -> Result<ClientConfig, rustls::Error> {

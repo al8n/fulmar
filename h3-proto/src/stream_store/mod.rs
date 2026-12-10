@@ -16,14 +16,31 @@
 
 use crate::event::StreamId;
 
-mod sealed {
-  pub trait Sealed {}
+pub(crate) mod sealed {
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  use crate::event::StreamId;
+
+  /// Crate-internal sealed supertrait for [`StreamStore`](super::StreamStore).
+  ///
+  /// On the bare `no_std`, no-alloc tier this also exposes checked O(1) direct slot
+  /// access by stable index so the connection can link and drain parked peer-reset
+  /// cancellations in FIFO order without rescanning surviving slots.
+  pub trait Sealed<S> {
+    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+    fn get_mut_indexed(&mut self, id: StreamId) -> Option<(usize, &mut S)>;
+
+    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+    fn get_at_mut(&mut self, index: usize) -> Option<&mut S>;
+
+    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+    fn remove_at(&mut self, index: usize) -> Option<(StreamId, S)>;
+  }
 }
 
 /// Per-tier keyed storage for request/response streams.
 ///
 /// Sealed: only the crate's [`ArrayStore`] and `SlabStore` implement it.
-pub trait StreamStore<S>: sealed::Sealed {
+pub trait StreamStore<S>: sealed::Sealed<S> {
   /// A shared reference to the stream stored under `id`, if any.
   fn get(&self, id: StreamId) -> Option<&S>;
   /// A mutable reference to the stream stored under `id`, if any.
@@ -123,7 +140,37 @@ impl<'a, S, const N: usize> ArrayStore<'a, S, N> {
   }
 }
 
-impl<S, const N: usize> sealed::Sealed for ArrayStore<'_, S, N> {}
+impl<S, const N: usize> sealed::Sealed<S> for ArrayStore<'_, S, N> {
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  fn get_mut_indexed(&mut self, id: StreamId) -> Option<(usize, &mut S)> {
+    self
+      .slots
+      .as_mut_slice()
+      .iter_mut()
+      .enumerate()
+      .find_map(|(i, s)| match &mut s.entry {
+        Some((sid, v)) if *sid == id => Some((i, v)),
+        _ => None,
+      })
+  }
+
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  fn get_at_mut(&mut self, index: usize) -> Option<&mut S> {
+    self
+      .slots
+      .as_mut_slice()
+      .get_mut(index)
+      .and_then(|s| s.entry.as_mut().map(|(_, v)| v))
+  }
+
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  fn remove_at(&mut self, index: usize) -> Option<(StreamId, S)> {
+    let slot = self.slots.as_mut_slice().get_mut(index)?;
+    let entry = slot.entry.take()?;
+    self.len = self.len.saturating_sub(1);
+    Some(entry)
+  }
+}
 
 impl<S, const N: usize> StreamStore<S> for ArrayStore<'_, S, N> {
   fn get(&self, id: StreamId) -> Option<&S> {
@@ -227,7 +274,7 @@ cfg_heap! {
     }
   }
 
-  impl<S> sealed::Sealed for SlabStore<S> {}
+  impl<S> sealed::Sealed<S> for SlabStore<S> {}
 
   impl<S> StreamStore<S> for SlabStore<S> {
     fn get(&self, id: StreamId) -> Option<&S> {

@@ -193,13 +193,6 @@ pub(crate) const RESET_CAP: usize = 4;
 pub(crate) struct PendingResets {
   slots: [Option<PendingReset>; RESET_CAP],
   len: usize,
-  /// Heap-tier overflow for peer-reset local-half cancellations (`RESET_STREAM` with
-  /// `H3_REQUEST_CANCELLED`, without `STOP_SENDING`) when a multi-stream burst exceeds
-  /// `RESET_CAP` inline slots before `poll_transmit` drains them. Pushing and popping
-  /// are O(1); ids stay unique because callers remove the stream from `streams` upon
-  /// recording and `contains` fences reuse until drained.
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  overflow_cancels: std::vec::Vec<StreamId>,
 }
 
 impl PendingResets {
@@ -208,31 +201,26 @@ impl PendingResets {
     Self {
       slots: [None; RESET_CAP],
       len: 0,
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      overflow_cancels: std::vec::Vec::new(),
     }
   }
 
   /// Whether a reset for `id` is already recorded in the inline slots (O(1)).
-  fn contains_slot(&self, id: StreamId) -> bool {
+  /// The carrier's "first stream error wins" guard and the reset call sites use this
+  /// so a stream is never reset twice.
+  pub(crate) fn contains(&self, id: StreamId) -> bool {
     self
       .slots
       .iter()
       .any(|s| matches!(s, Some(r) if r.id == id))
   }
 
-  /// Whether a reset for `id` is already recorded. The carrier's "first stream error
-  /// wins" guard and the reset call sites use this so a stream is never reset twice.
-  pub(crate) fn contains(&self, id: StreamId) -> bool {
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    {
-      self.contains_slot(id)
-        || (!self.overflow_cancels.is_empty() && self.overflow_cancels.contains(&id))
-    }
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    {
-      self.contains_slot(id)
-    }
+  /// Whether at least one REQUIRED abort is queued in the inline channel (O(1)).
+  pub(crate) fn has_required(&self) -> bool {
+    self
+      .slots
+      .iter()
+      .take(self.len.min(RESET_CAP))
+      .any(|s| matches!(s, Some(r) if !r.best_effort))
   }
 
   /// Snapshots the ids of every NOT-YET-RECONCILED recorded reset into a fixed array
@@ -305,43 +293,6 @@ impl PendingResets {
     })
   }
 
-  /// Records a local-half `RESET_STREAM(H3_REQUEST_CANCELLED)` (without `STOP_SENDING`)
-  /// for a peer-reset `General` stream `id`.
-  ///
-  /// Deduped against the inline `slots` in O(1) and displaces a best-effort GOAWAY
-  /// rejection when the inline channel is full. When all `RESET_CAP` inline slots hold
-  /// distinct required aborts:
-  /// - on the heap tiers, pushes `id` to `overflow_cancels` in O(1) and returns `true`
-  ///   (uniqueness holds because callers remove `id` from `streams` immediately and
-  ///   `contains` fences reuse until drained);
-  /// - on the bare tier, returns `false` without allocating so the caller can park the
-  ///   cancel in the stream's own slot while immediately recycling any seeded buffer.
-  pub(crate) fn record_cancel(&mut self, id: StreamId) -> bool {
-    if self.contains_slot(id) {
-      return true;
-    }
-    let entry = PendingReset {
-      id,
-      code: crate::error::H3Error::RequestCancelled.code(),
-      reset: true,
-      stop: false,
-      best_effort: false,
-      reconciled: true,
-    };
-    if self.insert_into_slots(entry) {
-      return true;
-    }
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    {
-      self.overflow_cancels.push(id);
-      true
-    }
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    {
-      false
-    }
-  }
-
   /// Inserts `entry` unless its stream is already recorded. A full channel takes a
   /// required entry in place of its first best-effort one; a best-effort entry finds
   /// no room there.
@@ -349,11 +300,6 @@ impl PendingResets {
     if self.contains(entry.id) {
       return true;
     }
-    self.insert_into_slots(entry)
-  }
-
-  /// Inserts `entry` into the inline `slots` (or displaces the first best-effort entry).
-  fn insert_into_slots(&mut self, entry: PendingReset) -> bool {
     if self.len < RESET_CAP {
       let Some(slot) = self.slots.get_mut(self.len) else {
         return false;
@@ -383,23 +329,7 @@ impl PendingResets {
   /// queued. Required aborts always preempt best-effort GOAWAY rejections and byte
   /// transmits.
   pub(crate) fn pop_required(&mut self) -> Option<StreamKind> {
-    let required = self.pop_matching(false);
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    {
-      required.or_else(|| {
-        self
-          .overflow_cancels
-          .pop()
-          .map(|id| StreamKind::ResetStream {
-            id,
-            code: crate::error::H3Error::RequestCancelled.code(),
-          })
-      })
-    }
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    {
-      required
-    }
+    self.pop_matching(false)
   }
 
   /// The next best-effort GOAWAY rejection signal to emit (`RESET_STREAM`, then
@@ -496,6 +426,66 @@ impl PendingResets {
       *tail = None;
     }
     self.len = last;
+  }
+}
+
+#[cfg(feature = "std")]
+type CancelIdSet = std::collections::HashSet<StreamId>;
+#[cfg(all(not(feature = "std"), any(feature = "alloc", feature = "no-atomic")))]
+type CancelIdSet = hashbrown::HashSet<StreamId>;
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+struct PeerCancelInner {
+  queue: std::collections::VecDeque<StreamId>,
+  set: CancelIdSet,
+}
+
+/// Heap-tier FIFO queue of peer-reset local-half `RESET_STREAM(H3_REQUEST_CANCELLED)`
+/// aborts, kept separate from [`PendingResets`] so peer cancellations never consume
+/// inline reset capacity, drain in strict arrival order (O(1) push/pop), and fence
+/// stream-ID reuse in O(1) via an indexed set. Lazily boxed so idle connections pay
+/// only one pointer word (8 bytes) and zero heap allocations.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+pub(crate) struct PeerCancels {
+  inner: Option<std::boxed::Box<PeerCancelInner>>,
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+impl PeerCancels {
+  /// An empty peer-cancellation queue (zero allocation).
+  pub(crate) const fn new() -> Self {
+    Self { inner: None }
+  }
+
+  /// Whether no peer cancellations await transmission (O(1)).
+  pub(crate) fn is_empty(&self) -> bool {
+    self.inner.as_ref().is_none_or(|b| b.queue.is_empty())
+  }
+
+  /// Whether `id` has a peer cancellation awaiting transmission (O(1)).
+  pub(crate) fn contains(&self, id: StreamId) -> bool {
+    self.inner.as_ref().is_some_and(|b| b.set.contains(&id))
+  }
+
+  /// Appends `id` in arrival order if not already queued (O(1) amortized).
+  pub(crate) fn push(&mut self, id: StreamId) {
+    let inner = self.inner.get_or_insert_with(|| {
+      std::boxed::Box::new(PeerCancelInner {
+        queue: std::collections::VecDeque::new(),
+        set: CancelIdSet::default(),
+      })
+    });
+    if inner.set.insert(id) {
+      inner.queue.push_back(id);
+    }
+  }
+
+  /// Pops the oldest queued cancellation in FIFO order (O(1)).
+  pub(crate) fn pop(&mut self) -> Option<StreamId> {
+    let inner = self.inner.as_mut()?;
+    let id = inner.queue.pop_front()?;
+    inner.set.remove(&id);
+    Some(id)
   }
 }
 

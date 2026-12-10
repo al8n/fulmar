@@ -1857,6 +1857,113 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     assert!(s20_headers_seen, "s20 HEADERS must transmit");
     assert_eq!(client.poll_event(), None);
   }
+
+  // Bare 6-slot General client: both callback orders for 4 peer cancellations + 1
+  // application `reset_stream` survive without failing closed, and steady new peer
+  // cancellations drain in strict FIFO order without starving older entries.
+  for peer_first in [true, false] {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 6] = [
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+      StreamSlot::EMPTY,
+    ];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let get: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      (":authority", "example.com"),
+    ];
+    let app_id = StreamId::new(0);
+    let peer_ids = [
+      StreamId::new(4),
+      StreamId::new(8),
+      StreamId::new(12),
+      StreamId::new(16),
+    ];
+    let late_id = StreamId::new(20);
+    for id in [
+      app_id,
+      peer_ids[0],
+      peer_ids[1],
+      peer_ids[2],
+      peer_ids[3],
+      late_id,
+    ] {
+      client.open_request(id, get).expect("open");
+      while client.poll_transmit().is_some() {}
+    }
+    if peer_first {
+      for id in peer_ids {
+        client.handle_stream_reset(id, H3Error::RequestRejected.code());
+      }
+      client.reset_stream(app_id, H3Error::ExcessiveLoad.code());
+    } else {
+      client.reset_stream(app_id, H3Error::ExcessiveLoad.code());
+      for id in peer_ids {
+        client.handle_stream_reset(id, H3Error::RequestRejected.code());
+      }
+    }
+    assert_eq!(client.poll_event(), None, "no ConnError on either order");
+    // Poll once, then arrive `late_id` peer cancellation — older peer_ids must still
+    // drain strictly ahead of `late_id` in FIFO order.
+    let mut peer_order = [StreamId::new(0); 5];
+    let mut peer_n = 0usize;
+    let mut app_reset_seen = false;
+    let mut app_stop_seen = false;
+    let mut late_injected = false;
+    while let Some(t) = client.poll_transmit() {
+      match t.kind() {
+        StreamKind::ResetStream { id, code } if id == app_id => {
+          assert_eq!(code, H3Error::ExcessiveLoad.code());
+          app_reset_seen = true;
+        }
+        StreamKind::StopSending { id, code } if id == app_id => {
+          assert_eq!(code, H3Error::ExcessiveLoad.code());
+          app_stop_seen = true;
+        }
+        StreamKind::ResetStream { id, code } => {
+          assert_eq!(code, H3Error::RequestCancelled.code());
+          peer_order[peer_n] = id;
+          peer_n += 1;
+        }
+        other => panic!("unexpected transmit: {other:?}"),
+      }
+      if !late_injected {
+        late_injected = true;
+        client.handle_stream_reset(late_id, H3Error::RequestRejected.code());
+      }
+    }
+    assert!(app_reset_seen && app_stop_seen);
+    assert_eq!(peer_n, 5);
+    assert_eq!(
+      peer_order,
+      [peer_ids[0], peer_ids[1], peer_ids[2], peer_ids[3], late_id]
+    );
+    assert_eq!(client.poll_event(), None);
+  }
 }
 
 #[test]

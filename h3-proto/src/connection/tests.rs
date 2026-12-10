@@ -12701,6 +12701,111 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   );
   assert!(c.poll_transmit().is_none());
   assert_eq!(c.reset_tombstone_count(), 0);
+
+  // Case 6: callback-order invariance for 4 peer cancellations + 1 application
+  // `reset_stream`, plus strict FIFO & 1:1 fair alternation so steady new arrivals
+  // never starve an older cancellation.
+  for peer_first in [true, false] {
+    let mut c = general_client_after_peer_settings();
+    let app_id = StreamId::new(0);
+    let peer_ids = [
+      StreamId::new(4),
+      StreamId::new(8),
+      StreamId::new(12),
+      StreamId::new(16),
+    ];
+    for id in core::iter::once(app_id).chain(peer_ids) {
+      c.open_request(id, &GET_REQUEST[..]).expect("open");
+      assert_eq!(drain_transmits(&mut c), 1);
+    }
+    if peer_first {
+      for id in peer_ids {
+        c.handle_stream_reset(id, H3Error::RequestRejected.code());
+      }
+      c.reset_stream(app_id, H3Error::ExcessiveLoad.code());
+    } else {
+      c.reset_stream(app_id, H3Error::ExcessiveLoad.code());
+      for id in peer_ids {
+        c.handle_stream_reset(id, H3Error::RequestRejected.code());
+      }
+    }
+    assert!(
+      !c.is_failed(),
+      "4 peer cancellations + 1 reset_stream must survive (peer_first={peer_first})"
+    );
+    let mut seen_resets = Vec::new();
+    let mut seen_stops = Vec::new();
+    while let Some(t) = c.poll_transmit() {
+      match t.kind() {
+        StreamKind::ResetStream { id, .. } => seen_resets.push(id),
+        StreamKind::StopSending { id, .. } => seen_stops.push(id),
+        other => panic!("unexpected transmit: {other:?}"),
+      }
+    }
+    seen_resets.sort_by_key(|id| id.get());
+    assert_eq!(
+      seen_resets,
+      std::vec![
+        StreamId::new(0),
+        StreamId::new(4),
+        StreamId::new(8),
+        StreamId::new(12),
+        StreamId::new(16)
+      ]
+    );
+    assert_eq!(seen_stops, std::vec![app_id]);
+  }
+
+  // Steady arrival of new peer cancellations + inline resets never starves an older
+  // peer cancellation: older FIFO entries always emit in bounded polls.
+  let mut c = general_client_after_peer_settings();
+  let streams = [
+    StreamId::new(0),
+    StreamId::new(4),
+    StreamId::new(8),
+    StreamId::new(12),
+    StreamId::new(16),
+    StreamId::new(20),
+  ];
+  for id in streams {
+    c.open_request(id, &GET_REQUEST[..]).expect("open");
+    assert_eq!(drain_transmits(&mut c), 1);
+  }
+  c.handle_stream_reset(streams[0], H3Error::RequestRejected.code());
+  c.handle_stream_reset(streams[1], H3Error::RequestRejected.code());
+  c.reset_stream(streams[2], H3Error::ExcessiveLoad.code());
+  let mut emitted = Vec::new();
+  // Poll once, inject a new peer cancellation; repeat — older `streams[0]` and
+  // `streams[1]` must emit ahead of newer arrivals `streams[3]` and `streams[4]`.
+  for next_peer in [streams[3], streams[4], streams[5]] {
+    if let Some(t) = c.poll_transmit() {
+      emitted.push(t.kind());
+    }
+    c.handle_stream_reset(next_peer, H3Error::RequestRejected.code());
+  }
+  while let Some(t) = c.poll_transmit() {
+    emitted.push(t.kind());
+  }
+  let peer_order: Vec<StreamId> = emitted
+    .iter()
+    .filter_map(|k| match *k {
+      StreamKind::ResetStream { id, code } if code == H3Error::RequestCancelled.code() => Some(id),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    peer_order,
+    std::vec![streams[0], streams[1], streams[3], streams[4], streams[5]],
+    "peer cancellations must drain in strict FIFO arrival order without starvation"
+  );
+  assert!(
+    emitted.contains(&StreamKind::ResetStream {
+      id: streams[2],
+      code: H3Error::ExcessiveLoad.code()
+    }),
+    "inline application reset must also emit"
+  );
+  assert!(!c.is_failed());
 }
 
 #[test]
@@ -12793,8 +12898,10 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   let mut s = general_server_handshaking_with_peer_settings();
   for id in [s0, s4] {
     s.provide_stream(StreamRole::Request, id);
-    let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
-    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    {
+      let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
+      assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    }
     s.send_response(id, &RESPONSE[..], true)
       .expect("send response");
   }
@@ -12839,8 +12946,10 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   ];
   for id in core::iter::once(s0).chain(aborted) {
     s.provide_stream(StreamRole::Request, id);
-    let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
-    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    {
+      let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
+      assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    }
     s.send_response(id, &RESPONSE[..], true)
       .expect("send response");
     assert_eq!(drain_transmits(&mut s), 1);
@@ -12876,6 +12985,49 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   assert!(sibling_seen);
   assert_eq!(s.reset_tombstone_count(), 0);
   assert!(!s.is_failed());
+
+  // Case E: reserved/GREASE (0x21), unknown (0x9999), and connection-only (0x0109)
+  // reset codes are equivalent to `H3_NO_ERROR` per RFC 9114 §§8–8.1 and must preserve
+  // queued response DATA and FIN identically to literal 0x0100.
+  for code in [0x21u64, 0x40, 0x9999, H3Error::SettingsError.code()] {
+    let mut s = general_server_handshaking_with_peer_settings();
+    s.provide_stream(StreamRole::Request, s0);
+    {
+      let mut frames = s.handle_stream(s0, &get, &mut scratch).expect("frames");
+      assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+    }
+    s.send_response(s0, &RESPONSE[..], true)
+      .expect("send response");
+    s.send_data_on(s0, bytes::Bytes::from_static(b"early-response"))
+      .expect("queue data");
+    s.finish(s0).expect("queue fin");
+    assert_eq!(
+      s.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::Existing(s0))
+    );
+    let data_len = {
+      let t = s.poll_transmit().expect("DATA");
+      assert_eq!(t.kind(), StreamKind::Existing(s0));
+      assert!(!t.fin());
+      t.len()
+    };
+    s.consume_transmit(2);
+    s.handle_stream_reset(s0, code);
+    assert!(s.stream_is_gone(s0));
+    assert_eq!(s.reset_tombstone_count(), 0);
+    {
+      let t = s.poll_transmit().expect("remaining response DATA");
+      assert_eq!(t.kind(), StreamKind::Existing(s0));
+      assert_eq!(t.len(), data_len - 2);
+      assert!(!t.fin());
+    }
+    {
+      let t = s.poll_transmit().expect("queued response FIN");
+      assert_eq!(t.kind(), StreamKind::Existing(s0));
+      assert!(t.fin() && t.is_empty());
+    }
+    assert!(s.poll_transmit().is_none());
+  }
 }
 
 #[test]

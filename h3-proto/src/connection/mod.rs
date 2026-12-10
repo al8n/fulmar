@@ -46,7 +46,12 @@ mod queue;
 use core::marker::PhantomData;
 
 use derive_more::IsVariant;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+use queue::PeerCancels;
 use queue::{BoundedQueue, GoAwayTx, PendingResets, ResetTombstones, TX_CAP, TxError, TxRing};
+
+#[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+use crate::stream_store::sealed::Sealed as _;
 
 use crate::{
   Error, HeaderSet,
@@ -146,9 +151,28 @@ const STREAM_TYPE_PUSH: u64 = 0x01;
 const STREAM_TYPE_QPACK_ENC: u64 = 0x02;
 /// The uni-stream type byte for the QPACK decoder stream (RFC 9204 §4.2).
 const STREAM_TYPE_QPACK_DEC: u64 = 0x03;
-/// Wire code for `H3_NO_ERROR` (RFC 9114 §8.1), used when a client stops uploading
-/// at a server's request while an early response is still being delivered (RFC 9114 §4.1).
-const H3_NO_ERROR_CODE: u64 = 0x0100;
+
+/// Whether a peer `RESET_STREAM` error code is a recognized HTTP/3 request-stream abort
+/// (RFC 9114 §8.1). `H3_NO_ERROR` (`0x0100`), reserved/GREASE codes (`0x1f * N + 0x21`),
+/// unknown codes, and connection-only / QPACK-only codes are treated as equivalent to
+/// `H3_NO_ERROR` per RFC 9114 §§8–8.1 so a server delivering an early response preserves
+/// its queued response DATA and FIN when a client stops uploading with any such code.
+const fn is_request_abort_code(code: u64) -> bool {
+  matches!(
+    code,
+    0x0101 // H3_GENERAL_PROTOCOL_ERROR
+      | 0x0102 // H3_INTERNAL_ERROR
+      | 0x0105 // H3_FRAME_UNEXPECTED
+      | 0x0106 // H3_FRAME_ERROR
+      | 0x0107 // H3_EXCESSIVE_LOAD
+      | 0x010b // H3_REQUEST_REJECTED
+      | 0x010c // H3_REQUEST_CANCELLED
+      | 0x010d // H3_REQUEST_INCOMPLETE
+      | 0x010e // H3_MESSAGE_ERROR
+      | 0x010f // H3_CONNECT_ERROR
+      | 0x0110 // H3_VERSION_FALLBACK
+  )
+}
 
 /// Capacity for accumulating the peer control stream's SETTINGS frame *payload*.
 ///
@@ -351,12 +375,13 @@ impl<'req, ReqBuf> StreamSlotFsm<'req, ReqBuf> {
 #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
 enum StreamSlotFsm<'req, ReqBuf> {
   Live(Stream<'req, ReqBuf>),
-  /// Bare-tier overflow for a peer-reset stream whose local
-  /// `RESET_STREAM(H3_REQUEST_CANCELLED)` did not fit in `PendingResets`. Any seeded
-  /// HEADERS buffer was already returned to `Connection::req_seed`; forms an intrusive
-  /// singly-linked list headed by `Connection::cancel_head`.
+  /// Bare-tier parked peer-reset stream awaiting `RESET_STREAM(H3_REQUEST_CANCELLED)`.
+  /// Any seeded HEADERS buffer was already returned to `Connection::req_seed`; forms a
+  /// FIFO intrusive singly-linked list by stable 1-based slot index
+  /// (`Connection::cancel_head`..`cancel_tail`) so draining is O(1) via direct slot
+  /// removal and never touches `PendingResets` inline slots.
   CancelPending {
-    next: Option<StreamId>,
+    next: Option<core::num::NonZeroUsize>,
   },
 }
 
@@ -391,17 +416,23 @@ impl<'req, ReqBuf> StreamSlotFsm<'req, ReqBuf> {
     }
   }
 
-  fn replace_with_cancel(&mut self, next: Option<StreamId>) -> Option<ReqBuf> {
+  fn replace_with_cancel(&mut self, next: Option<core::num::NonZeroUsize>) -> Option<ReqBuf> {
     match core::mem::replace(self, Self::CancelPending { next }) {
       Self::Live(fsm) => Some(fsm.into_buffer()),
       Self::CancelPending { .. } => None,
     }
   }
 
-  const fn next_cancel(&self) -> Option<StreamId> {
+  const fn next_cancel(&self) -> Option<core::num::NonZeroUsize> {
     match self {
       Self::CancelPending { next } => *next,
       Self::Live(_) => None,
+    }
+  }
+
+  fn set_next_cancel(&mut self, next: Option<core::num::NonZeroUsize>) {
+    if let Self::CancelPending { next: slot } = self {
+      *slot = next;
     }
   }
 }
@@ -2438,12 +2469,22 @@ pub struct Connection<
   /// carry. [`goaway`](Self::goaway) then sends none: the client can open no further
   /// request, so none is needed (RFC 9114 §5.2).
   request_ids_spent: bool,
-  /// Bare-tier head of the intrusive singly-linked list of `CancelPending` slots whose
-  /// peer-reset `RESET_STREAM(H3_REQUEST_CANCELLED)` overflowed `pending_resets`; lets
-  /// [`poll_transmit`](Self::poll_transmit) drain them directly without scanning
-  /// surviving entries. Heap tiers spill directly into `pending_resets` instead.
+  /// Heap-tier FIFO queue of peer-reset local-half `RESET_STREAM(H3_REQUEST_CANCELLED)`
+  /// aborts, kept separate from `pending_resets` so peer cancellations never consume
+  /// inline reset slots, drain in arrival order in O(1), and fence reuse in O(1).
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  peer_cancels: PeerCancels,
+  /// Bare-tier FIFO intrusive singly-linked list (`cancel_head`..`cancel_tail`) of
+  /// parked `CancelPending` slots by stable 1-based slot index; drains in O(1) via
+  /// direct slot removal and leaves all `pending_resets` inline slots free.
   #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  cancel_head: Option<StreamId>,
+  cancel_head: Option<core::num::NonZeroUsize>,
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  cancel_tail: Option<core::num::NonZeroUsize>,
+  /// Fair 1:1 alternation toggle when BOTH `pending_resets` (required) and the
+  /// peer-cancellation channel have work ready, preventing steady arrivals in either
+  /// channel from starving older entries in the other.
+  prefer_peer_cancel: bool,
   /// The terminal connection error, recorded by [`fail`](Self::fail) /
   /// [`Phase::fail_into`] when the `Failed` transition happens (the FIRST fatal
   /// error wins). This dedicated slot — NOT the bounded `events` queue — is what
@@ -2679,8 +2720,13 @@ where
       goaway_event_due: false,
       accept_bound: 0,
       request_ids_spent: false,
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      peer_cancels: PeerCancels::new(),
       #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
       cancel_head: None,
+      #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+      cancel_tail: None,
+      prefer_peer_cancel: false,
       conn_error: None,
       pending_resets: PendingResets::new(),
       reset_tombstones: ResetTombstones::new(),
@@ -3090,7 +3136,10 @@ where
     // entry, no RESET (it is already tombstoned/reset), no `tunnel_id`. The peer's
     // (or driver's) re-use of a spent id is refused here; `open_request` pre-checks the
     // same set and reports `StreamCreation`.
-    if self.reset_tombstones.contains(id) || self.pending_resets.contains(id) {
+    if self.reset_tombstones.contains(id)
+      || self.pending_resets.contains(id)
+      || self.has_peer_cancel_for(id)
+    {
       return RequestRegister::Rejected;
     }
     // Idempotent re-provide of an already-registered LIVE request id: the entry (and
@@ -3211,54 +3260,101 @@ where
 
   /// Schedules a local `RESET_STREAM(H3_REQUEST_CANCELLED)` (without `STOP_SENDING` or a
   /// tombstone) for a peer-reset `General` stream `id` whose local send half had not yet
-  /// finished on the wire, and releases its stream slot (and any seeded HEADERS buffer).
+  /// finished on the wire, and releases its seeded HEADERS buffer immediately.
   ///
-  /// On the heap tiers `pending_resets.record_cancel` always succeeds in O(1), spilling
-  /// bursts above `RESET_CAP` to its overflow list and removing `id` from `streams`
-  /// immediately. On the bare tier, if all `RESET_CAP` inline slots hold distinct
-  /// required aborts, the entry transitions in place to `CancelPending` (immediately
-  /// recycling `req_seed`) and links onto `cancel_head` so `poll_transmit` drains it
-  /// directly without allocating or rescanning surviving entries.
+  /// Kept strictly separate from `pending_resets` so peer cancellations can never occupy
+  /// the bounded inline slots required by application `reset_stream`, carrier errors, or
+  /// capacity backstops regardless of callback order:
+  /// - heap tiers remove `id` from `streams` immediately and push onto the O(1) FIFO
+  ///   `peer_cancels` queue (with O(1) indexed reuse fencing);
+  /// - bare tier parks `id` in its own slot (`CancelPending`), recycles `req_seed`
+  ///   immediately, and appends its stable 1-based slot index to the FIFO
+  ///   `cancel_head`..`cancel_tail` list for O(1) direct removal in `poll_transmit`.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   fn schedule_peer_reset_cancel(&mut self, id: StreamId) {
-    if self.pending_resets.record_cancel(id) {
+    self.remove_stream(id);
+    if self.tunnel_id == Some(id) {
+      self.tunnel_id = None;
+    }
+    if !self.pending_resets.contains(id) {
+      self.peer_cancels.push(id);
+    }
+  }
+
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  fn schedule_peer_reset_cancel(&mut self, id: StreamId) {
+    if self.pending_resets.contains(id) {
       self.remove_stream(id);
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
-    } else {
-      self.park_cancel_pending(id);
+      return;
     }
-  }
-
-  /// Parks an overflow peer-reset cancellation in the stream's own slot on the bare tier,
-  /// immediately recycling any seeded HEADERS buffer and linking onto `cancel_head`.
-  /// Unreachable on the heap tiers (`PendingResets::record_cancel` always returns `true`).
-  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  fn park_cancel_pending(&mut self, _id: StreamId) {}
-
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  fn park_cancel_pending(&mut self, id: StreamId) {
-    let prev = self.cancel_head;
-    if let Some(entry) = self.streams.get_mut(id) {
-      let reclaimed = entry.fsm.replace_with_cancel(prev);
-      if entry.seeded {
-        if let Some(buf) = reclaimed {
-          self.req_seed = Some(buf);
-        }
-        entry.seeded = false;
+    let Some((idx, entry)) = self.streams.get_mut_indexed(id) else {
+      return;
+    };
+    let Some(slot_tag) = idx.checked_add(1).and_then(core::num::NonZeroUsize::new) else {
+      return;
+    };
+    let reclaimed = entry.fsm.replace_with_cancel(None);
+    if entry.seeded {
+      if let Some(buf) = reclaimed {
+        self.req_seed = Some(buf);
       }
-      entry.peer_closed = true;
-      self.cancel_head = Some(id);
+      entry.seeded = false;
+    }
+    entry.peer_closed = true;
+    if let Some(tail_tag) = self.cancel_tail {
+      let tail_idx = tail_tag.get().saturating_sub(1);
+      if let Some(tail) = self.streams.get_at_mut(tail_idx) {
+        tail.fsm.set_next_cancel(Some(slot_tag));
+      }
+      self.cancel_tail = Some(slot_tag);
+    } else {
+      self.cancel_head = Some(slot_tag);
+      self.cancel_tail = Some(slot_tag);
     }
   }
 
-  /// Pops the head bare-tier `CancelPending` stream, advances `cancel_head`, and frees
-  /// its store slot (its seeded HEADERS buffer was already recycled on entry).
+  /// Whether at least one peer-reset local cancellation awaits transmission (O(1)).
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  fn has_peer_cancel(&self) -> bool {
+    !self.peer_cancels.is_empty()
+  }
+
   #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  fn take_cancel_pending(&mut self) -> Option<StreamId> {
-    let id = self.cancel_head?;
-    let entry = self.streams.remove(id)?;
+  const fn has_peer_cancel(&self) -> bool {
+    self.cancel_head.is_some()
+  }
+
+  /// Whether `id` has a queued peer-reset cancellation in the separate heap queue (O(1)).
+  /// On the bare tier, parked cancellations remain in `streams` (`CancelPending`) and are
+  /// fenced directly by `streams.get(id)`.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  fn has_peer_cancel_for(&self, id: StreamId) -> bool {
+    self.peer_cancels.contains(id)
+  }
+
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  const fn has_peer_cancel_for(&self, _id: StreamId) -> bool {
+    false
+  }
+
+  /// Pops the oldest queued peer-reset cancellation in strict FIFO order (O(1)).
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  fn take_peer_cancel(&mut self) -> Option<StreamId> {
+    self.peer_cancels.pop()
+  }
+
+  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+  fn take_peer_cancel(&mut self) -> Option<StreamId> {
+    let head_tag = self.cancel_head?;
+    let head_idx = head_tag.get().saturating_sub(1);
+    let (id, entry) = self.streams.remove_at(head_idx)?;
     self.cancel_head = entry.fsm.next_cancel();
+    if self.cancel_head.is_none() {
+      self.cancel_tail = None;
+    }
     if self.tunnel_id == Some(id) {
       self.tunnel_id = None;
     }
@@ -3364,6 +3460,7 @@ where
     // A reset for `id` already recorded already owns this stream's single abort — do not
     // record a duplicate with a different code (first code wins).
     if self.pending_resets.contains(id)
+      || self.has_peer_cancel_for(id)
       || self
         .streams
         .get(id)
@@ -4769,13 +4866,14 @@ where
       }
       let send = entry.send;
       let observed = entry.observed;
-      // RFC 9114 §4.1: a server may send `STOP_SENDING(H3_NO_ERROR)` while delivering
-      // an early response, and the client answers with `RESET_STREAM(H3_NO_ERROR)`.
-      // Preserve queued response DATA and FIN: retire the entry if our response FIN is
-      // already enqueued (`SendState::Closed`), or keep it with `peer_closed` set so
-      // the server can finish sending its response. Only an unobserved `Idle` stream
-      // has no response path and falls through to abandonment below.
-      if !Ro::IS_CLIENT && code == H3_NO_ERROR_CODE && (observed || send != SendState::Idle) {
+      // RFC 9114 §§4.1, 8–8.1: a server may send `STOP_SENDING(H3_NO_ERROR)` while
+      // delivering an early response, and the client answers with `RESET_STREAM`
+      // carrying `H3_NO_ERROR` or a reserved/unknown/context-inappropriate code (all
+      // equivalent to `H3_NO_ERROR`). Preserve queued response DATA and FIN: retire the
+      // entry if our response FIN is already enqueued (`SendState::Closed`), or keep it
+      // with `peer_closed` set so the server can finish sending its response. Only an
+      // unobserved `Idle` stream has no response path and falls through to abandonment.
+      if !Ro::IS_CLIENT && !is_request_abort_code(code) && (observed || send != SendState::Idle) {
         if send == SendState::Closed {
           self.remove_stream(id);
           if self.tunnel_id == Some(id) {
@@ -5184,22 +5282,30 @@ where
     // deferred close FIN so ring availability is current before scheduling below.
     self.tx.reclaim_tombstones();
     self.try_send_fin();
-    // Required stream aborts always take priority over everything else.
-    if let Some(kind) = self.pending_resets.pop_required() {
-      self.last_tx = LastTransmit::Signal;
-      return Some(Transmit::new(kind, &[], false));
-    }
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    if let Some(id) = self.take_cancel_pending() {
-      self.last_tx = LastTransmit::Signal;
-      return Some(Transmit::new(
-        StreamKind::ResetStream {
+    // Required stream aborts (`pending_resets` and the separate peer-cancellation
+    // channel) always take priority over best-effort rejections, GOAWAY, and byte-ring
+    // traffic. Both channels are strictly FIFO internally; when both are non-empty,
+    // strictly alternate 1:1 via `prefer_peer_cancel` so steady arrivals in one channel
+    // can never starve older entries in the other.
+    let has_inline_req = self.pending_resets.has_required();
+    let has_peer_cancel = self.has_peer_cancel();
+    if has_inline_req || has_peer_cancel {
+      let take_peer = has_peer_cancel && (!has_inline_req || self.prefer_peer_cancel);
+      if has_inline_req && has_peer_cancel {
+        self.prefer_peer_cancel = !self.prefer_peer_cancel;
+      }
+      let kind = if take_peer {
+        self.take_peer_cancel().map(|id| StreamKind::ResetStream {
           id,
           code: H3Error::RequestCancelled.code(),
-        },
-        &[],
-        false,
-      ));
+        })
+      } else {
+        self.pending_resets.pop_required()
+      };
+      if let Some(kind) = kind {
+        self.last_tx = LastTransmit::Signal;
+        return Some(Transmit::new(kind, &[], false));
+      }
     }
     let control = self.control_out_id();
     let goaway_ready =
@@ -5620,7 +5726,10 @@ where
     // wedging the stream). A reset id is single-use: refuse it until the tombstone
     // clears. (`reconcile_pending_resets` above also tombstoned any id a `Frames`
     // carrier just condemned, so a freshly-condemned id is fenced here too.)
-    if self.reset_tombstones.contains(id) || self.pending_resets.contains(id) {
+    if self.reset_tombstones.contains(id)
+      || self.pending_resets.contains(id)
+      || self.has_peer_cancel_for(id)
+    {
       return Err(Error::Protocol(H3Error::StreamCreation));
     }
     // REJECT a duplicate / retried open of an already-tracked LIVE id BEFORE any

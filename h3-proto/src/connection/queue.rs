@@ -7,7 +7,7 @@ use core::{marker::PhantomData, ops::Range};
 
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 use crate::backend::DataBuf;
-use crate::event::{Event, StreamId, StreamKind, Transmit};
+use crate::event::{Event, StreamId, StreamKind, StreamRole, Transmit};
 
 /// Adds `a + b` and reduces it modulo `cap` without using `%` (which would trip
 /// the `arithmetic_side_effects` deny on a possible `% 0`). Callers guarantee
@@ -187,7 +187,6 @@ pub(crate) const RESET_CAP: usize = 4;
 /// [`poll_transmit`]: crate::connection::Connection::poll_transmit
 pub(crate) struct PendingResets {
   slots: [Option<PendingReset>; RESET_CAP],
-  head: usize,
   len: usize,
 }
 
@@ -196,7 +195,6 @@ impl PendingResets {
   pub(crate) const fn new() -> Self {
     Self {
       slots: [None; RESET_CAP],
-      head: 0,
       len: 0,
     }
   }
@@ -264,8 +262,7 @@ impl PendingResets {
       return true;
     }
     if self.len < RESET_CAP {
-      let tail = wrap_add(self.head, self.len, RESET_CAP);
-      let Some(slot) = self.slots.get_mut(tail) else {
+      let Some(slot) = self.slots.get_mut(self.len) else {
         return false;
       };
       *slot = Some(entry);
@@ -275,8 +272,7 @@ impl PendingResets {
     if entry.best_effort {
       return false;
     }
-    // Full, so every slot is in the live window: overwrite a best-effort entry in
-    // place (emission order among distinct streams is incidental).
+    // Full, so every slot is live: overwrite the first best-effort entry in place.
     match self
       .slots
       .iter_mut()
@@ -290,57 +286,234 @@ impl PendingResets {
     }
   }
 
-  /// The next abort signal to emit, or `None` if nothing is pending. Used by
-  /// [`poll_transmit`] to emit one per call: an entry's `RESET_STREAM`, then — for an
-  /// entry that also stops the peer's sending half — its `STOP_SENDING` on the next
-  /// call, after which the entry is gone.
-  ///
-  /// [`poll_transmit`]: crate::connection::Connection::poll_transmit
-  pub(crate) fn pop_signal(&mut self) -> Option<StreamKind> {
+  /// The next REQUIRED abort signal (`RESET_STREAM`) to emit, or `None` if none is
+  /// queued. Required aborts always preempt best-effort GOAWAY rejections and byte
+  /// transmits.
+  pub(crate) fn pop_required(&mut self) -> Option<StreamKind> {
+    self.pop_matching(false)
+  }
+
+  /// The next best-effort GOAWAY rejection signal to emit (`RESET_STREAM`, then
+  /// `STOP_SENDING` on the next call), or `None` if none is queued.
+  pub(crate) fn pop_best_effort(&mut self) -> Option<StreamKind> {
+    self.pop_matching(true)
+  }
+
+  /// Pops the earliest queued signal matching `best_effort`, preserving FIFO order
+  /// among remaining entries.
+  fn pop_matching(&mut self, best_effort: bool) -> Option<StreamKind> {
+    let live = self.len.min(RESET_CAP);
+    for pos in 0..live {
+      let Some(entry) = self.slots.get(pos).copied().flatten() else {
+        continue;
+      };
+      if entry.best_effort != best_effort {
+        continue;
+      }
+      if entry.reset && entry.stop {
+        // The reset now; the entry stays in place for its STOP_SENDING.
+        if let Some(slot) = self.slots.get_mut(pos) {
+          *slot = Some(PendingReset {
+            reset: false,
+            ..entry
+          });
+        }
+        return Some(StreamKind::ResetStream {
+          id: entry.id,
+          code: entry.code,
+        });
+      }
+      self.remove_at(pos);
+      return Some(if entry.reset {
+        StreamKind::ResetStream {
+          id: entry.id,
+          code: entry.code,
+        }
+      } else {
+        StreamKind::StopSending {
+          id: entry.id,
+          code: entry.code,
+        }
+      });
+    }
+    None
+  }
+
+  /// Clears any pending `STOP_SENDING` for `id` once the peer has terminated its
+  /// sending half (`RESET_STREAM` or `FIN`, RFC 9000 §3.5), while retaining any
+  /// outstanding response-side `RESET_STREAM`. Removes the entry if neither half
+  /// remains to signal.
+  pub(crate) fn clear_stop(&mut self, id: StreamId) {
+    let live = self.len.min(RESET_CAP);
+    for pos in 0..live {
+      let Some(entry) = self.slots.get(pos).copied().flatten() else {
+        continue;
+      };
+      if entry.id != id {
+        continue;
+      }
+      if !entry.stop {
+        return;
+      }
+      if entry.reset {
+        if let Some(slot) = self.slots.get_mut(pos) {
+          *slot = Some(PendingReset {
+            stop: false,
+            ..entry
+          });
+        }
+      } else {
+        self.remove_at(pos);
+      }
+      return;
+    }
+  }
+
+  /// Removes the entry at `pos` and shifts later live entries left to preserve FIFO
+  /// order.
+  fn remove_at(&mut self, pos: usize) {
+    let live = self.len.min(RESET_CAP);
+    if pos >= live {
+      return;
+    }
+    let last = live.saturating_sub(1);
+    for i in pos..last {
+      let next = self.slots.get(i.saturating_add(1)).copied().flatten();
+      if let Some(dst) = self.slots.get_mut(i) {
+        *dst = next;
+      }
+    }
+    if let Some(tail) = self.slots.get_mut(last) {
+      *tail = None;
+    }
+    self.len = last;
+  }
+}
+
+/// The widest an encoded HTTP/3 GOAWAY frame can be: a 1-byte type (`0x07`),
+/// a 1-byte length (`1..=8`), and one QUIC varint identifier (at most 8 bytes).
+const GOAWAY_FRAME_CAP: usize = 10;
+
+/// Delivery phase of [`GoAwayTx`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoAwayTxState {
+  /// Encoded and ready to yield for the first time.
+  Ready,
+  /// Yielded by [`GoAwayTx::poll`], awaiting implicit acknowledgment or
+  /// [`GoAwayTx::consume`].
+  InFlight,
+  /// Driver reported partial progress (or a stall cleared after another transmit
+  /// took a turn): re-yield remaining bytes on the next poll.
+  Partial,
+  /// Driver reported zero progress (`consume(0)` with remaining bytes): let the
+  /// byte ring take a turn if it has work, then retry.
+  Stalled,
+}
+
+/// Dedicated single-slot transmit buffer for this endpoint's own GOAWAY frame.
+///
+/// Kept outside the byte [`TxRing`] so a flow-controlled request/response stream at
+/// the head of the ring cannot delay GOAWAY indefinitely, and so a full ring cannot
+/// block GOAWAY from arming. Matches [`TxRing`]'s poll-advances and partial-write
+/// ([`consume`](Self::consume)) contract.
+pub(crate) struct GoAwayTx {
+  buf: [u8; GOAWAY_FRAME_CAP],
+  /// Encoded frame length in bytes (`0` when no GOAWAY is pending).
+  len: u8,
+  /// Bytes acknowledged by [`consume`](Self::consume) so far.
+  consumed: u8,
+  state: GoAwayTxState,
+}
+
+impl GoAwayTx {
+  /// An empty (inactive) GOAWAY transmit slot.
+  pub(crate) const fn new() -> Self {
+    Self {
+      buf: [0u8; GOAWAY_FRAME_CAP],
+      len: 0,
+      consumed: 0,
+      state: GoAwayTxState::Ready,
+    }
+  }
+
+  /// Encodes a GOAWAY frame carrying `id` and arms the slot for transmission.
+  /// Every valid QUIC varint identifier fits in [`GOAWAY_FRAME_CAP`] bytes.
+  pub(crate) fn arm(&mut self, id: u64) {
+    if let Ok(written) = crate::frame::encode_goaway(id, &mut self.buf) {
+      self.len = u8::try_from(written.min(GOAWAY_FRAME_CAP)).unwrap_or(0);
+      self.consumed = 0;
+      self.state = GoAwayTxState::Ready;
+    }
+  }
+
+  /// Whether an encoded GOAWAY frame is still awaiting completion.
+  pub(crate) const fn is_pending(&self) -> bool {
+    self.len > 0
+  }
+
+  /// Whether the last poll of this GOAWAY made zero progress (`consume(0)`).
+  pub(crate) const fn is_stalled(&self) -> bool {
+    self.len > 0 && matches!(self.state, GoAwayTxState::Stalled)
+  }
+
+  /// Clears a zero-progress stall after another transmit took a turn, so the next
+  /// poll retries the remaining GOAWAY bytes.
+  pub(crate) fn clear_stall(&mut self) {
+    if matches!(self.state, GoAwayTxState::Stalled) {
+      self.state = GoAwayTxState::Partial;
+    }
+  }
+
+  /// Acknowledges a previously yielded GOAWAY unless a partial
+  /// [`consume`](Self::consume) left unwritten bytes.
+  pub(crate) fn reclaim(&mut self) {
+    if self.len == 0 {
+      return;
+    }
+    match self.state {
+      GoAwayTxState::Ready => {}
+      GoAwayTxState::InFlight => self.clear(),
+      GoAwayTxState::Partial | GoAwayTxState::Stalled => {
+        if self.consumed >= self.len {
+          self.clear();
+        }
+      }
+    }
+  }
+
+  /// Records that the driver wrote `n` bytes of the in-flight GOAWAY transmit.
+  pub(crate) fn consume(&mut self, n: usize) {
+    if self.len == 0 {
+      return;
+    }
+    let len = usize::from(self.len);
+    let prev = usize::from(self.consumed);
+    let next = prev.saturating_add(n).min(len);
+    self.consumed = u8::try_from(next).unwrap_or(self.len);
+    if next < len && n == 0 {
+      self.state = GoAwayTxState::Stalled;
+    } else {
+      self.state = GoAwayTxState::Partial;
+    }
+  }
+
+  /// Lends the remaining GOAWAY bytes targeting `control`, marking the slot
+  /// in-flight until the next [`reclaim`](Self::reclaim).
+  pub(crate) fn poll(&mut self, control: StreamId) -> Option<Transmit<'_>> {
     if self.len == 0 {
       return None;
     }
-    let head = self.head;
-    let Some(entry) = self.slots.get(head).copied().flatten() else {
-      // Unreachable — the live window holds only `Some` — but skip the hole rather
-      // than stall the channel.
-      self.drop_front();
-      return None;
-    };
-    if entry.reset && entry.stop {
-      // The reset now; the entry stays for its STOP_SENDING.
-      if let Some(slot) = self.slots.get_mut(head) {
-        *slot = Some(PendingReset {
-          reset: false,
-          ..entry
-        });
-      }
-      return Some(StreamKind::ResetStream {
-        id: entry.id,
-        code: entry.code,
-      });
-    }
-    self.drop_front();
-    Some(if entry.reset {
-      StreamKind::ResetStream {
-        id: entry.id,
-        code: entry.code,
-      }
-    } else {
-      StreamKind::StopSending {
-        id: entry.id,
-        code: entry.code,
-      }
-    })
+    let start = usize::from(self.consumed);
+    let end = usize::from(self.len);
+    let slice = self.buf.get(start..end)?;
+    self.state = GoAwayTxState::InFlight;
+    Some(Transmit::new(StreamKind::Existing(control), slice, false))
   }
 
-  /// Removes the front entry.
-  fn drop_front(&mut self) {
-    if let Some(slot) = self.slots.get_mut(self.head) {
-      *slot = None;
-    }
-    self.head = wrap_add(self.head, 1, RESET_CAP);
-    self.len = self.len.saturating_sub(1);
+  fn clear(&mut self) {
+    self.len = 0;
+    self.consumed = 0;
+    self.state = GoAwayTxState::Ready;
   }
 }
 
@@ -756,6 +929,65 @@ where
     self.drop_head_tombstones(capacity);
   }
 
+  /// Drops any leading tombstoned slots when no transmit is in flight, freeing
+  /// their ring slots without acknowledging a live `front`.
+  pub(crate) fn reclaim_tombstones(&mut self) {
+    if self.front.is_some() {
+      return;
+    }
+    let capacity = self.capacity();
+    if capacity == 0 {
+      return;
+    }
+    self.drop_head_tombstones(capacity);
+  }
+
+  /// Whether the ring currently holds at least one non-tombstoned transmit.
+  pub(crate) fn has_live(&self) -> bool {
+    let capacity = self.capacity();
+    for offset in 0..self.len.min(capacity) {
+      let index = wrap_add(self.head, offset, capacity);
+      if self.slots.get(index).is_some_and(|s| !s.tombstone) {
+        return true;
+      }
+    }
+    false
+  }
+
+  /// Whether our control-stream setup transmit (`OpenUni(ControlOut)`, carrying the
+  /// stream type byte and leading `SETTINGS` frame) is still live in the ring
+  /// (queued or partially written). GOAWAY waits until it has drained so `SETTINGS`
+  /// is always first on the control stream (RFC 9114 §6.2.1).
+  pub(crate) fn has_open_control(&self) -> bool {
+    let capacity = self.capacity();
+    for offset in 0..self.len.min(capacity) {
+      let index = wrap_add(self.head, offset, capacity);
+      if let Some(slot) = self.slots.get(index)
+        && !slot.tombstone
+        && slot.kind == StreamKind::OpenUni(StreamRole::ControlOut)
+      {
+        return true;
+      }
+    }
+    false
+  }
+
+  /// Whether the next live transmit at the head of the ring is an `OpenUni` setup
+  /// transmit that has not stalled with zero progress (`consume(0)`).
+  pub(crate) fn front_is_unstalled_open_uni(&self) -> bool {
+    if self.len == 0 {
+      return false;
+    }
+    let is_open_uni = self
+      .slots
+      .get(self.head)
+      .is_some_and(|slot| !slot.tombstone && slot.kind.is_open_uni());
+    if !is_open_uni {
+      return false;
+    }
+    !matches!(self.front, Some(f) if f.consume_seen && f.consumed == 0)
+  }
+
   /// Advances the head past any leading tombstoned slots (freeing each held body),
   /// so [`poll`](Self::poll) lands on the next live transmit or empties the ring.
   fn drop_head_tombstones(&mut self, capacity: usize) {
@@ -808,6 +1040,33 @@ impl<B> TxRing<'_, B> {
       front.consume_seen = true;
     }
   }
+
+  /// Whether a transmit is currently held in `front`.
+  pub(crate) const fn has_front(&self) -> bool {
+    self.front.is_some()
+  }
+
+  /// Withdraws an in-flight head [`StreamKind::OpenRequest`] that made zero
+  /// progress (`consume(0)`) when no stream has been allocated yet. Returns `true`
+  /// if the head slot was tombstoned and `front` cleared.
+  pub(crate) fn withdraw_unstarted_front_open_request(&mut self) -> bool {
+    let Some(front) = self.front else {
+      return false;
+    };
+    if !front.consume_seen || front.consumed > 0 {
+      return false;
+    }
+    let Some(slot) = self.slots.get_mut(self.head) else {
+      return false;
+    };
+    if slot.tombstone || slot.kind != StreamKind::OpenRequest {
+      return false;
+    }
+    slot.tombstone = true;
+    clear_slot_body(slot);
+    self.front = None;
+    true
+  }
 }
 
 impl<B> TxRing<'_, B>
@@ -830,16 +1089,24 @@ where
     self.capacity_via_mut().saturating_sub(self.len) >= n
   }
 
-  /// Tombstones every queued [`StreamKind::OpenRequest`] transmit not yet handed to
-  /// the driver — all of them but an in-flight front, which [`poll`](Self::poll) lent
-  /// already and the driver may have partly written — and returns how many.
-  /// [`poll`](Self::poll) then skips them, so the driver is never told to open a
-  /// request stream the connection may no longer initiate, while one it already
-  /// holds finishes.
-  pub(crate) fn withdraw_open_requests(&mut self) -> usize {
+  /// Tombstones every queued [`StreamKind::OpenRequest`] transmit that has not yet
+  /// opened a stream: every unpolled `OpenRequest`, plus an in-flight head that
+  /// made zero progress (`consume(0)`) with `stream_allocated == false`. Preserves
+  /// any in-flight head that wrote bytes (`consumed > 0`) or whose stream was
+  /// already allocated (`stream_allocated == true`), and preserves an implicitly
+  /// acknowledged head (`!consume_seen`). Returns how many transmits were
+  /// withdrawn.
+  pub(crate) fn withdraw_open_requests(&mut self, stream_allocated: bool) -> usize {
     let capacity = self.capacity_via_mut();
-    let first = usize::from(self.front.is_some());
     let mut withdrawn = 0usize;
+    let first = if self.front.is_some() {
+      if !stream_allocated && self.withdraw_unstarted_front_open_request() {
+        withdrawn = 1;
+      }
+      1
+    } else {
+      0
+    };
     for offset in first..self.len.min(capacity) {
       let index = wrap_add(self.head, offset, capacity);
       if let Some(slot) = self.slots.get_mut(index)

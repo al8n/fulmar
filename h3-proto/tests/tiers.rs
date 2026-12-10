@@ -726,6 +726,228 @@ fn bare_tier_goaway_rejections_take_no_tombstones() {
   );
 }
 
+/// Round-2 GOAWAY fixes on the bare (`no_std`, no-alloc) tier:
+/// 1. zero-progress polled `OpenRequest` is withdrawn on peer GOAWAY;
+/// 2. flow-controlled response DATA does not delay GOAWAY;
+/// 3. `consume_transmit(0)` on an empty rejection signal does not duplicate
+///    implicitly-acknowledged DATA;
+/// 4. peer `RESET_STREAM` clears pending `StopSending` while retaining unpolled
+///    `ResetStream`;
+/// 5. continuous best-effort rejections do not starve accepted response DATA.
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+#[test]
+fn bare_tier_goaway_round2_scheduling_and_cleanup() {
+  // ── 1) Bare client: zero-progress polled OpenRequest withdrawn on GOAWAY ────
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut client = BorrowedConnection::<Client>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    client.open_with(REQUEST_HEADERS).expect("open_with");
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::OpenRequest)
+    );
+    client.consume_transmit(0);
+    let goaway: &[u8] = &[0x07, 0x01, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), goaway, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    assert!(
+      client.poll_transmit().is_none(),
+      "zero-progress unallocated OpenRequest withdrawn on bare tier"
+    );
+    assert_eq!(client.open_with(REQUEST_HEADERS), Err(Error::GoingAway));
+  }
+
+  // Build a valid GET request HEADERS frame with a stack-only client.
+  let mut req_wire = [0u8; 256];
+  let req_len = {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut c = BorrowedConnection::<Client, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    c.start().expect("start");
+    while c.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 256];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = c.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let get: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      (":authority", "example.com"),
+    ];
+    c.open_request(StreamId::new(0), get).expect("open_request");
+    let t = c.poll_transmit().expect("request HEADERS");
+    let n = t.bytes().len();
+    req_wire[..n].copy_from_slice(t.bytes());
+    n
+  };
+
+  // ── 2–5) Bare server: GOAWAY scheduling, consume isolation, stop cleanup ────
+  let mut request_headers = [0u8; HDR_CAP];
+  let mut control_payload = [0u8; CTRL_CAP];
+  let mut tx_bytes = [0u8; TX_BYTES_CAP];
+  let mut event_slots = [None; EVENT_QUEUE_CAP];
+  let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+  let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+  let mut server = BorrowedConnection::<Server, General>::with_buffers(
+    &mut request_headers[..],
+    &mut control_payload[..],
+    &mut tx_bytes[..],
+    &mut event_slots[..],
+    &mut uni_slots[..],
+    &mut stream_slots[..],
+  );
+  server.start().expect("start failed");
+  while server.poll_transmit().is_some() {}
+  let control = StreamId::new(3);
+  let accepted = StreamId::new(0);
+  server.provide_stream(StreamRole::ControlOut, control);
+  let mut scratch = [0u8; 512];
+  let settings: &[u8] = &[0x00, 0x04, 0x00];
+  if let Ok(mut frames) = server.handle_stream(StreamId::new(2), settings, &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  server.provide_stream(StreamRole::Request, accepted);
+  if let Ok(mut frames) = server.handle_stream(accepted, &req_wire[..req_len], &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  let response: &[(&str, &str)] = &[(":status", "200")];
+  server
+    .send_response(accepted, response, true)
+    .expect("send_response");
+  while server.poll_transmit().is_some() {}
+
+  // Finding 3 on bare: flow-controlled DATA does not delay GOAWAY.
+  server
+    .send_data_on(accepted, &b"blocked"[..])
+    .expect("queue DATA");
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(accepted))
+  );
+  server.consume_transmit(0);
+  assert_eq!(server.goaway(), Ok(Some(4)));
+  let goaway_ok = {
+    let t = server
+      .poll_transmit()
+      .expect("GOAWAY preempts flow-controlled DATA");
+    t.kind() == StreamKind::Existing(control) && t.bytes() == [0x07, 0x01, 0x04]
+  };
+  assert!(goaway_ok);
+  // Blocked DATA resumes next and is implicitly acknowledged.
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(accepted))
+  );
+
+  // Finding 2 on bare: rejection + consume_transmit(0) does not duplicate DATA.
+  let rejected = H3Error::RequestRejected.code();
+  let r1 = StreamId::new(4);
+  server.provide_stream(StreamRole::Request, r1);
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r1,
+      code: rejected
+    })
+  );
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: r1,
+      code: rejected
+    })
+  );
+  server.consume_transmit(0);
+  assert!(
+    server.poll_transmit().is_none(),
+    "DATA was reclaimed before rejection signals"
+  );
+
+  // Finding 5 on bare: peer reset clears pending StopSending while keeping ResetStream.
+  let r2 = StreamId::new(8);
+  server.provide_stream(StreamRole::Request, r2);
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r2,
+      code: rejected
+    })
+  );
+  server.handle_stream_reset(r2, 0x010c);
+  assert!(server.poll_transmit().is_none());
+
+  let r3 = StreamId::new(12);
+  server.provide_stream(StreamRole::Request, r3);
+  server.handle_stream_reset(r3, 0x010c);
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r3,
+      code: rejected
+    })
+  );
+  assert!(server.poll_transmit().is_none());
+
+  // Finding 4 on bare: ongoing rejections yield a turn to accepted DATA.
+  server
+    .send_data_on(accepted, &b"progress"[..])
+    .expect("queue accepted DATA");
+  server.provide_stream(StreamRole::Request, StreamId::new(16));
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: StreamId::new(16),
+      code: rejected
+    })
+  );
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: StreamId::new(16),
+      code: rejected
+    })
+  );
+  server.provide_stream(StreamRole::Request, StreamId::new(20));
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(accepted)),
+    "accepted DATA gets a turn after the bounded rejection burst"
+  );
+}
+
 #[test]
 fn bare_tier_default_connection_type_is_small() {
   let connection_size = core::mem::size_of::<StaticConnection<Client>>();

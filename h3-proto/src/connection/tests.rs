@@ -10529,3 +10529,482 @@ fn a_rejected_request_is_aborted_in_both_directions() {
   assert_eq!(second, Some(StreamKind::StopSending { id: rejected, code }));
   assert!(s.poll_transmit().is_none());
 }
+
+// ── GOAWAY round-2 scheduling, withdrawal and signal-cleanup tests ──────────────
+
+fn transmit_all_bytes(t: &Transmit<'_>) -> Vec<u8> {
+  let mut out = Vec::new();
+  for seg in t.segments() {
+    out.extend_from_slice(seg);
+  }
+  out
+}
+
+/// A General-mode server past setup and peer SETTINGS, with request stream 0
+/// accepted, its GET request observed, and its 200 response HEADERS already drained.
+/// Returns `(server, control_out_id, accepted_stream_id)`.
+fn server_ready_for_response_data() -> (StaticConnection<Server, General>, StreamId, StreamId) {
+  let mut s = Connection::<Server, General>::new();
+  let control = start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  let accepted = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, accepted);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = s
+      .handle_stream(accepted, &get, &mut sc)
+      .expect("request HEADERS");
+    while frames.next().expect("request frame").is_some() {}
+  }
+  s.send_response(accepted, &RESPONSE[..], true)
+    .expect("final response");
+  assert_eq!(drain_transmits(&mut s), 1, "response HEADERS drained");
+  (s, control, accepted)
+}
+
+#[test]
+fn goaway_withdraws_a_zero_progress_polled_connect_request() {
+  // Finding 1: after `open_with`, the driver polls `OpenRequest` while QUIC has no
+  // bidi stream credit, reports `consume_transmit(0)` without registering a stream,
+  // and GOAWAY arrives. The unstarted `OpenRequest` must be withdrawn so the next
+  // poll does not tell the driver to open a stream after GOAWAY (RFC 9114 §5.2).
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert!(
+    c.poll_transmit().is_none(),
+    "zero-progress unallocated OpenRequest is withdrawn"
+  );
+  assert!(!c.request_sent, "request counts as unsent once withdrawn");
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+
+  // Sibling ordering: GOAWAY arrives while `OpenRequest` is lent, before the driver
+  // reports `consume_transmit(0)` with no stream allocated.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  c.consume_transmit(0);
+  assert!(
+    c.poll_transmit().is_none(),
+    "zero-progress consume after GOAWAY withdraws unallocated OpenRequest"
+  );
+  assert!(!c.request_sent);
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+}
+
+#[test]
+fn goaway_preserves_a_zero_progress_connect_request_once_stream_is_allocated() {
+  // Once the driver has opened the QUIC stream and registered it via `provide_stream`,
+  // a zero-byte write (`consume_transmit(0)` from stream flow control) must still be
+  // preserved after GOAWAY so the allocated stream receives its HEADERS.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  c.provide_stream(StreamRole::Request, StreamId::new(0));
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  {
+    let t = c
+      .poll_transmit()
+      .expect("allocated stream still receives its HEADERS");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    assert_eq!(t.len(), total);
+  }
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Ok(()));
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn rejection_signal_with_zero_consume_does_not_duplicate_written_data() {
+  // Finding 2: fully write a response DATA frame using implicit acknowledgment, then
+  // reject a late request, poll its `ResetStream` and `StopSending`, and report
+  // `consume_transmit(0)` for the empty signal. The DATA frame must already have been
+  // reclaimed before the rejection signal returned, so it is never re-emitted.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"payload"))
+    .expect("queue response DATA");
+  {
+    let t = s.poll_transmit().expect("response DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+  }
+  // Implicit acknowledgment: driver wrote all bytes without calling consume_transmit.
+  let late = StreamId::new(4);
+  s.provide_stream(StreamRole::Request, late);
+  let rejected = H3Error::RequestRejected.code();
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: late,
+      code: rejected
+    })
+  );
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: late,
+      code: rejected
+    })
+  );
+  s.consume_transmit(0);
+  assert!(
+    s.poll_transmit().is_none(),
+    "zero-byte consume on StopSending must not re-yield already-written DATA"
+  );
+
+  // Sibling: a partially written DATA frame stays intact across rejection signals whose
+  // driver calls `consume_transmit(0)`.
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"hello world"))
+    .expect("queue second DATA");
+  let total = {
+    let t = s.poll_transmit().expect("second DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+    t.len()
+  };
+  s.consume_transmit(3);
+  let late2 = StreamId::new(8);
+  s.provide_stream(StreamRole::Request, late2);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: late2,
+      code: rejected
+    })
+  );
+  s.consume_transmit(0);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: late2,
+      code: rejected
+    })
+  );
+  s.consume_transmit(0);
+  {
+    let t = s.poll_transmit().expect("remaining DATA resumes");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+    assert_eq!(t.len(), total - 3, "exact unwritten remainder");
+  }
+  assert!(s.poll_transmit().is_none());
+
+  // Sibling: implicit-ack DATA followed by a stalled GOAWAY (`consume_transmit(0)` on
+  // GOAWAY) must not rewind the already-written DATA frame either.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"once"))
+    .expect("queue DATA");
+  {
+    let t = s.poll_transmit().expect("DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+  }
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  {
+    let t = s.poll_transmit().expect("GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  s.consume_transmit(0);
+  {
+    let t = s.poll_transmit().expect("GOAWAY retried, not DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  assert!(s.poll_transmit().is_none(), "DATA was never duplicated");
+}
+
+#[test]
+fn flow_controlled_response_does_not_delay_goaway() {
+  // Finding 3: an accepted response exhausts its QUIC stream credit (`consume_transmit(0)`),
+  // keeping its DATA at the head of the byte ring. `goaway()` must still reach the
+  // control stream on the next poll, and the blocked DATA resumes afterwards.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"blocked response"))
+    .expect("queue DATA");
+  let expected_data = {
+    let t = s.poll_transmit().expect("initial DATA offer");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+    transmit_all_bytes(&t)
+  };
+  s.consume_transmit(0);
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  {
+    let t = s
+      .poll_transmit()
+      .expect("GOAWAY scheduled independently of blocked DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+    assert!(!t.fin());
+  }
+  {
+    let t = s
+      .poll_transmit()
+      .expect("blocked DATA resumes after GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+    assert_eq!(transmit_all_bytes(&t), expected_data);
+  }
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn flow_controlled_client_request_does_not_delay_goaway() {
+  // Client-role sibling of Finding 3: a flow-controlled request body on stream 0
+  // cannot delay the client's GOAWAY(0) on its control stream.
+  let mut c = Connection::<Client, General>::new();
+  let control = start_and_open_setup(&mut c, 2);
+  assert_eq!(feed_control(&mut c, &peer_control_settings(&[])), Ok(()));
+  let req = StreamId::new(0);
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1, "request HEADERS drained");
+  c.send_data_on(req, bytes::Bytes::from_static(b"blocked upload"))
+    .expect("queue request DATA");
+  let expected_data = {
+    let t = c.poll_transmit().expect("request DATA");
+    assert_eq!(t.kind(), StreamKind::Existing(req));
+    transmit_all_bytes(&t)
+  };
+  c.consume_transmit(0);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c
+      .poll_transmit()
+      .expect("client GOAWAY goes out immediately");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  {
+    let t = c.poll_transmit().expect("blocked request DATA resumes");
+    assert_eq!(t.kind(), StreamKind::Existing(req));
+    assert_eq!(transmit_all_bytes(&t), expected_data);
+  }
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
+  // Part A: SETTINGS must finish on the control stream before GOAWAY, even when
+  // `OpenUni(ControlOut)` is only partially written.
+  let mut c = Connection::<Client>::new();
+  c.start().expect("start");
+  let control = StreamId::new(2);
+  c.provide_stream(StreamRole::ControlOut, control);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  let settings_len = {
+    let t = c.poll_transmit().expect("control stream SETTINGS");
+    assert_eq!(t.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
+    t.len()
+  };
+  c.consume_transmit(1);
+  {
+    let t = c
+      .poll_transmit()
+      .expect("SETTINGS remainder finishes before GOAWAY");
+    assert_eq!(t.kind(), StreamKind::OpenUni(StreamRole::ControlOut));
+    assert_eq!(t.len(), settings_len - 1);
+  }
+  let mut rest = Vec::new();
+  while let Some(t) = c.poll_transmit() {
+    rest.push((t.kind(), t.bytes().to_vec()));
+  }
+  assert!(
+    rest
+      .iter()
+      .any(|(k, b)| *k == StreamKind::Existing(control) && b.as_slice() == [0x07, 0x01, 0x00]),
+    "GOAWAY follows once SETTINGS completes: {rest:?}"
+  );
+
+  // Part B: partial writes on GOAWAY itself resume cleanly without resending written bytes.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"after"))
+    .expect("queue DATA");
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  {
+    let t = s.poll_transmit().expect("GOAWAY first offer");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  s.consume_transmit(1);
+  {
+    let t = s.poll_transmit().expect("GOAWAY remainder");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x01, 0x04]);
+  }
+  {
+    let t = s.poll_transmit().expect("DATA follows completed GOAWAY");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+  }
+  assert!(s.poll_transmit().is_none());
+
+  // Part C: if the control stream itself stalls (`consume_transmit(0)` on GOAWAY),
+  // a writable response stream still gets a turn, then GOAWAY retries.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"writable"))
+    .expect("queue DATA");
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  {
+    let t = s.poll_transmit().expect("GOAWAY first offer");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  s.consume_transmit(0);
+  {
+    let t = s
+      .poll_transmit()
+      .expect("writable response gets a turn while GOAWAY is stalled");
+    assert_eq!(t.kind(), StreamKind::Existing(accepted));
+  }
+  {
+    let t = s.poll_transmit().expect("GOAWAY retries after ring turn");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x04]);
+  }
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn best_effort_rejections_do_not_starve_goaway_or_accepted_data() {
+  // Finding 4: with GOAWAY and an accepted response queued, a continuous arrival of
+  // late requests (each adding ResetStream + StopSending) must not starve GOAWAY or
+  // the accepted response.
+  let (mut s, control, accepted) = server_ready_for_response_data();
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"must progress"))
+    .expect("queue accepted DATA");
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  let mut next_late = 4u64;
+  s.provide_stream(StreamRole::Request, StreamId::new(next_late));
+  next_late += 4;
+
+  let mut saw_goaway_at = None;
+  let mut saw_data_at = None;
+  for step in 1..=8usize {
+    let kind = s.poll_transmit().expect("work remains").kind();
+    if kind == StreamKind::Existing(control) && saw_goaway_at.is_none() {
+      saw_goaway_at = Some(step);
+    } else if kind == StreamKind::Existing(accepted) && saw_data_at.is_none() {
+      saw_data_at = Some(step);
+    }
+    if step.is_multiple_of(2) {
+      // Feed another late request as each rejection pair drains.
+      s.provide_stream(StreamRole::Request, StreamId::new(next_late));
+      next_late += 4;
+    }
+  }
+  assert_eq!(
+    saw_goaway_at,
+    Some(3),
+    "GOAWAY gets a turn right after the first rejection pair"
+  );
+  assert_eq!(
+    saw_data_at,
+    Some(6),
+    "accepted response DATA gets a turn despite ongoing late requests"
+  );
+}
+
+#[test]
+fn required_reset_retains_priority_over_best_effort_rejections() {
+  // Required resets always preempt queued best-effort GOAWAY rejections, even when
+  // best-effort entries arrived earlier in `PendingResets`.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  s.provide_stream(StreamRole::Request, StreamId::new(4));
+  s.provide_stream(StreamRole::Request, StreamId::new(8));
+  s.reset_stream(accepted, 0x010c);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: accepted,
+      code: 0x010c
+    }),
+    "required reset preempts earlier best-effort rejections"
+  );
+}
+
+#[test]
+fn peer_reset_or_fin_clears_pending_stop_sending_on_rejected_request() {
+  // Finding 5: once the peer terminates its sending half on a rejected request
+  // (RESET_STREAM or FIN), any pending `STOP_SENDING` is cleared while an unpolled
+  // response-side `RESET_STREAM` is retained (RFC 9000 §3.5).
+  let (mut s, _control, _accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  let rejected = H3Error::RequestRejected.code();
+
+  // Case 1: peer RESET_STREAM arrives after `ResetStream` was polled.
+  let r1 = StreamId::new(8);
+  s.provide_stream(StreamRole::Request, r1);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r1,
+      code: rejected
+    })
+  );
+  s.handle_stream_reset(r1, 0x010c);
+  assert!(
+    s.poll_transmit().is_none(),
+    "no StopSending after peer already reset its sending half"
+  );
+
+  // Case 2: peer RESET_STREAM arrives BEFORE `ResetStream` is polled — keep our
+  // response-side `ResetStream`, drop `StopSending`.
+  let r2 = StreamId::new(12);
+  s.provide_stream(StreamRole::Request, r2);
+  s.handle_stream_reset(r2, 0x010c);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r2,
+      code: rejected
+    }),
+    "response-side reset is retained"
+  );
+  assert!(
+    s.poll_transmit().is_none(),
+    "no StopSending follows after peer reset"
+  );
+
+  // Case 3: peer FIN arrives after `ResetStream` was polled.
+  let r3 = StreamId::new(16);
+  s.provide_stream(StreamRole::Request, r3);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r3,
+      code: rejected
+    })
+  );
+  s.handle_stream_fin(r3);
+  assert!(
+    s.poll_transmit().is_none(),
+    "no StopSending after peer already FINed its sending half"
+  );
+
+  // Case 4: peer FIN arrives BEFORE `ResetStream` is polled — keep `ResetStream`,
+  // drop `StopSending`.
+  let r4 = StreamId::new(20);
+  s.provide_stream(StreamRole::Request, r4);
+  s.handle_stream_fin(r4);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: r4,
+      code: rejected
+    })
+  );
+  assert!(s.poll_transmit().is_none());
+}

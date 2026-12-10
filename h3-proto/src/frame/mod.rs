@@ -57,7 +57,7 @@ impl FrameType {
 /// Distinguishes every frame type whose placement RFC 9114 §7.2 constrains, so
 /// the request- and control-stream parsers can apply the per-stream policy:
 /// known-but-misplaced and HTTP/2-reserved types are
-/// [`H3Error::FrameUnexpected`](crate::error::H3Error::FrameUnexpected), while
+/// [`H3Error::FrameUnexpected`], while
 /// [`Unknown`](Self::Unknown) (GREASE / unknown extensions) is ignored.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant, derive_more::Display)]
 #[display("{}", self.as_str())]
@@ -79,7 +79,7 @@ pub enum FrameKind {
   MaxPushId,
   /// An HTTP/2-reserved frame type (0x02, 0x06, 0x08, 0x09) — forbidden on an
   /// HTTP/3 connection (RFC 9114 §7.2.8): always
-  /// [`H3Error::FrameUnexpected`](crate::error::H3Error::FrameUnexpected).
+  /// [`H3Error::FrameUnexpected`].
   Reserved,
   /// Any other type — GREASE or an unknown extension; ignore the payload
   /// (RFC 9114 §9).

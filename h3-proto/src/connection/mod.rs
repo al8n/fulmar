@@ -46,7 +46,7 @@ mod queue;
 use core::marker::PhantomData;
 
 use derive_more::IsVariant;
-use queue::{BoundedQueue, PendingResets, ResetTombstones, TX_CAP, TxError, TxRing};
+use queue::{BoundedQueue, GoAwayTx, PendingResets, ResetTombstones, TX_CAP, TxError, TxRing};
 
 use crate::{
   Error, HeaderSet,
@@ -1861,6 +1861,26 @@ enum SendGuard<T> {
   Proceed(T),
 }
 
+/// Maximum consecutive best-effort GOAWAY rejection signals (`RESET_STREAM` /
+/// `STOP_SENDING`) emitted before yielding a turn to GOAWAY or the byte ring when
+/// either has work ready (one complete rejection pair).
+const BEST_EFFORT_BURST: u8 = 2;
+
+/// Which transmit source the most recent [`Connection::poll_transmit`] lent, so
+/// [`Connection::consume_transmit`] and the next `poll_transmit`'s implicit
+/// acknowledgment apply only to the transmit actually returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastTransmit {
+  /// No transmit is awaiting implicit acknowledgment or `consume_transmit`.
+  None,
+  /// A zero-byte control signal (`RESET_STREAM` or `STOP_SENDING`).
+  Signal,
+  /// The dedicated control-stream GOAWAY frame ([`GoAwayTx`]).
+  GoAway,
+  /// A byte transmit from the [`TxRing`].
+  Ring,
+}
+
 /// The HTTP/3 Extended-CONNECT tunnel connection state machine.
 ///
 /// Parameterized by the [`Role`] ([`Client`] or [`Server`]). See the
@@ -1918,7 +1938,7 @@ enum SendGuard<T> {
 /// | [`send_data`](Self::send_data) | `Err(Closed)` | `Err(Closed)` | send (no request stream → `Closed`; oversize → `FrameError`; full ring → `WouldBlock`) | `Err(Closed)` |
 /// | [`close`](Self::close) | → `Closing` (+ deferred FIN) | → `Closing` (+ FIN) | → `Closing` (+ FIN) | no-op |
 /// | [`handle_stream_reset`](Self::handle_stream_reset) | → `Closing` + `Reset` (request id only; no FIN) | → `Closing` + `Reset` | → `Closing` + `Reset` | no-op |
-/// | [`goaway`](Self::goaway) | `Err(Closed)` | send GOAWAY (deferred until the control stream is provided / a slot frees; none once a server's request IDs are spent); no phase change | as `Handshaking` | `Closing`: as `Handshaking` once setup was queued, else `Err(Closed)`; `Failed`: `Err(Closed)` |
+/// | [`goaway`](Self::goaway) | `Err(Closed)` | send GOAWAY (waits for our control stream and its leading SETTINGS; none once a server's request IDs are spent); no phase change | as `Handshaking` | `Closing`: as `Handshaking` once setup was queued, else `Err(Closed)`; `Failed`: `Err(Closed)` |
 ///
 /// The `Created` terminal guard on the send paths enforces setup-before-traffic:
 /// the control stream's SETTINGS must reach the wire before any request / response
@@ -2140,11 +2160,20 @@ pub struct Connection<
   /// opens no new request; a server rejects every new request stream at or above it
   /// (see [`rejected_by_goaway`](Self::rejected_by_goaway)).
   local_goaway: Option<u64>,
-  /// Set by [`goaway`](Self::goaway) until its GOAWAY frame is enqueued: that waits
-  /// for the driver to provide our control stream's id, and for a free transmit slot.
-  /// [`poll_transmit`](Self::poll_transmit) retries it, as it retries the deferred
-  /// close FIN, and clears it once enqueued, so the frame is sent exactly once.
-  goaway_pending: bool,
+  /// Dedicated transmit slot for this endpoint's own GOAWAY frame, armed by
+  /// [`goaway`](Self::goaway) and scheduled independently of the byte [`TxRing`] so
+  /// a flow-controlled request/response stream cannot delay GOAWAY indefinitely.
+  /// Waits until the driver provides our control stream's id and the leading
+  /// `OpenUni(ControlOut)` SETTINGS transmit has drained.
+  goaway_tx: GoAwayTx,
+  /// Which source the most recent [`poll_transmit`](Self::poll_transmit) lent, so
+  /// [`consume_transmit`](Self::consume_transmit) and implicit acknowledgment apply
+  /// only to that transmit.
+  last_tx: LastTransmit,
+  /// Consecutive best-effort GOAWAY rejection signals emitted since the last
+  /// control-stream GOAWAY or byte-ring transmit, bounded at [`BEST_EFFORT_BURST`]
+  /// while either has work ready.
+  best_effort_streak: u8,
   /// An [`Event::GoAway`] is owed for the peer's current GOAWAY identifier (kept in
   /// `ctrl`): set when a GOAWAY sets or lowers it, cleared when
   /// [`poll_event`](Self::poll_event) delivers it. A flag rather than a queued event,
@@ -2390,7 +2419,9 @@ where
       close_pending: false,
       setup_queued: false,
       local_goaway: None,
-      goaway_pending: false,
+      goaway_tx: GoAwayTx::new(),
+      last_tx: LastTransmit::None,
+      best_effort_streak: 0,
       goaway_event_due: false,
       accept_bound: 0,
       request_ids_spent: false,
@@ -2462,6 +2493,15 @@ where
   /// [`Error::GoingAway`] from then on.
   const fn going_away(&self) -> bool {
     self.ctrl.goaway.is_some() || self.local_goaway.is_some()
+  }
+
+  /// Our outbound control stream's id once the driver has provided it.
+  fn control_out_id(&self) -> Option<StreamId> {
+    self
+      .roles
+      .get(StreamRole::ControlOut.index())
+      .copied()
+      .flatten()
   }
 
   /// Whether the CONNECT HEADERS exchange has completed (the tunnel is open).
@@ -3177,8 +3217,11 @@ where
     }
     if fed.goaway.is_some() {
       self.goaway_event_due = true;
-      if Ro::IS_CLIENT && self.tx.withdraw_open_requests() > 0 {
+      if Ro::IS_CLIENT && self.tx.withdraw_open_requests(self.tunnel_id.is_some()) > 0 {
         self.request_sent = false;
+        if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+          self.last_tx = LastTransmit::None;
+        }
       }
     }
     Ok(())
@@ -4044,7 +4087,28 @@ where
   /// acknowledges the previous transmit as fully written (the "driver re-polls"
   /// model). Calling this with no transmit in flight is a no-op.
   pub fn consume_transmit(&mut self, n: usize) {
-    self.tx.consume(n);
+    if self.phase.is_failed() {
+      self.last_tx = LastTransmit::None;
+      return;
+    }
+    match self.last_tx {
+      LastTransmit::None | LastTransmit::Signal => {}
+      LastTransmit::GoAway => self.goaway_tx.consume(n),
+      LastTransmit::Ring => {
+        self.tx.consume(n);
+        // If GOAWAY arrived while an unstarted `OpenRequest` was lent and the
+        // driver now reports zero progress with no stream allocated, withdraw it
+        // rather than offering it again after GOAWAY (RFC 9114 §5.2).
+        if Ro::IS_CLIENT
+          && self.ctrl.goaway.is_some()
+          && self.tunnel_id.is_none()
+          && self.tx.withdraw_unstarted_front_open_request()
+        {
+          self.request_sent = false;
+          self.last_tx = LastTransmit::None;
+        }
+      }
+    }
   }
 
   /// Attempts to enqueue the pending empty FIN transmit on the request stream.
@@ -4074,43 +4138,6 @@ where
       .is_ok()
     {
       self.close_pending = false;
-    }
-  }
-
-  /// Attempts to enqueue the pending GOAWAY frame ([`goaway`](Self::goaway)) on our
-  /// control stream. A no-op unless one is pending, the connection is not `Failed`
-  /// (a terminal connection sends nothing more), and the driver has provided our
-  /// control stream's id. A full ring leaves it pending for
-  /// [`poll_transmit`](Self::poll_transmit) to retry; a successful enqueue clears it,
-  /// so the frame is sent exactly once.
-  ///
-  /// The frame goes after our SETTINGS, which must open the control stream
-  /// (RFC 9114 §6.2.1): the driver provides the control stream's id only once it has
-  /// opened the stream for the setup transmit that carries them. It never FINs that
-  /// stream, which must not be closed (RFC 9114 §6.2.1).
-  fn try_send_goaway(&mut self)
-  where
-    TxBuf: AsMut<[u8]>,
-  {
-    if !self.goaway_pending || self.phase.is_failed() {
-      return;
-    }
-    let control = self
-      .roles
-      .get(StreamRole::ControlOut.index())
-      .copied()
-      .flatten();
-    let (Some(id), Some(control)) = (self.local_goaway, control) else {
-      return; // Nothing to send yet, or no control stream to send it on.
-    };
-    if self
-      .tx
-      .enqueue(StreamKind::Existing(control), false, |out| {
-        write_goaway_frame(out, id)
-      })
-      .is_ok()
-    {
-      self.goaway_pending = false;
     }
   }
 
@@ -4278,9 +4305,11 @@ where
       self.clear_reset_tombstone(id);
       return;
     }
-    // The peer reset a request stream we rejected after our GOAWAY: nothing is tracked
-    // for it, so there is nothing to do.
+    // The peer reset a request stream we rejected after our GOAWAY: the peer's
+    // sending half is now terminated, so clear any pending `STOP_SENDING` (RFC 9000
+    // §3.5) while keeping any outstanding response-side `RESET_STREAM`.
     if self.rejected_by_goaway(id) {
+      self.pending_resets.clear_stop(id);
       return;
     }
     if let Some(entry) = self.streams.get(id) {
@@ -4408,9 +4437,11 @@ where
       self.clear_reset_tombstone(id);
       return;
     }
-    // The FIN of a request stream rejected after our GOAWAY: nothing is tracked for it,
-    // so nothing is left to clear.
+    // The FIN of a request stream rejected after our GOAWAY: the peer's sending half
+    // has ended, so clear any pending `STOP_SENDING` (RFC 9000 §3.5) while keeping
+    // any outstanding response-side `RESET_STREAM`.
     if self.rejected_by_goaway(id) {
+      self.pending_resets.clear_stop(id);
       return;
     }
     if let Some(entry) = self.streams.get(id) {
@@ -4620,28 +4651,68 @@ where
     // this runs on a live (non-`Failed`) connection.
     self.reconcile_pending_resets();
     if self.phase.is_failed() {
+      self.last_tx = LastTransmit::None;
       return None;
     }
-    // Emit one pending abort signal FIRST, directly from the dedicated reset channel —
-    // never the byte ring, so it is never slot-gated and never stranded. A `RESET_STREAM`
-    // or `STOP_SENDING` carries no bytes (`fin = false`); the driver issues the QUIC
-    // `reset_stream(id, code)` / `stop_sending(id, code)`. The stream's DATA was purged
-    // when the reset was recorded / by the reconcile above, so no `Existing(id)` transmit
-    // precedes the abort.
-    if let Some(kind) = self.pending_resets.pop_signal() {
+    // Acknowledge ONLY the transmit returned by the previous `poll_transmit` BEFORE
+    // emitting any signal or frame, so an implicitly acknowledged byte-ring or GOAWAY
+    // transmit is retired before a reset/stop signal returns (and a `consume_transmit(0)`
+    // on that empty signal can never rewind the retired frame).
+    match self.last_tx {
+      LastTransmit::None | LastTransmit::Signal => {}
+      LastTransmit::GoAway => self.goaway_tx.reclaim(),
+      LastTransmit::Ring => self.tx.reclaim(),
+    }
+    self.last_tx = LastTransmit::None;
+    // Drop any leading tombstones when no byte-ring transmit is in flight, then retry a
+    // deferred close FIN so ring availability is current before scheduling below.
+    self.tx.reclaim_tombstones();
+    self.try_send_fin();
+    // Required stream aborts always take priority over everything else.
+    if let Some(kind) = self.pending_resets.pop_required() {
+      self.last_tx = LastTransmit::Signal;
       return Some(Transmit::new(kind, &[], false));
     }
-    // Acknowledge the transmit lent last and drop purged slots BEFORE the retries below,
-    // so the room they free is there for a deferred frame: otherwise a ring full of
-    // written or purged slots would turn the retry away and the `poll` after it would
-    // empty the ring and report nothing to send while that frame was ready.
-    self.tx.reclaim();
-    // Retry a close FIN that could not be enqueued under backpressure, so it is
-    // delivered once the ring drains (never lost). Likewise a GOAWAY that waited for
-    // our control stream's id or for room in the ring.
-    self.try_send_fin();
-    self.try_send_goaway();
-    self.tx.poll()
+    let control = self.control_out_id();
+    let goaway_ready =
+      control.is_some() && self.goaway_tx.is_pending() && !self.tx.has_open_control();
+    let ring_ready = self.tx.has_live();
+    // Bound consecutive best-effort GOAWAY rejection signals so a steady arrival of
+    // late requests cannot starve GOAWAY or writable accepted streams.
+    if self.best_effort_streak < BEST_EFFORT_BURST
+      && let Some(kind) = self.pending_resets.pop_best_effort()
+    {
+      self.best_effort_streak = self.best_effort_streak.saturating_add(1);
+      self.last_tx = LastTransmit::Signal;
+      return Some(Transmit::new(kind, &[], false));
+    }
+    // Schedule GOAWAY independently of blocked request streams once our control stream's
+    // leading SETTINGS have drained. Let unstalled setup `OpenUni` transmits finish
+    // first, and if GOAWAY itself stalled with `consume_transmit(0)`, give the byte ring
+    // a turn before retrying GOAWAY.
+    let run_goaway = goaway_ready
+      && (!self.goaway_tx.is_stalled() || !ring_ready)
+      && !self.tx.front_is_unstalled_open_uni();
+    if run_goaway && let Some(control) = control {
+      self.best_effort_streak = 0;
+      self.last_tx = LastTransmit::GoAway;
+      return self.goaway_tx.poll(control);
+    }
+    if ring_ready {
+      self.best_effort_streak = 0;
+      self.goaway_tx.clear_stall();
+      self.last_tx = LastTransmit::Ring;
+      return self.tx.poll();
+    }
+    // Nothing else is ready: drain any remaining best-effort rejection signals so
+    // `poll_transmit` never reports idle while one is pending.
+    if let Some(kind) = self.pending_resets.pop_best_effort() {
+      self.best_effort_streak = 1;
+      self.last_tx = LastTransmit::Signal;
+      return Some(Transmit::new(kind, &[], false));
+    }
+    self.best_effort_streak = 0;
+    None
   }
 
   /// Enqueues the control + QPACK setup streams: the control stream's type byte
@@ -4709,11 +4780,12 @@ where
   ///   using the connection.
   ///
   /// The frame follows our SETTINGS on the control stream, so it waits until the
-  /// driver has provided our control stream's id (after the setup transmit) and a
-  /// transmit slot is free: until then it is pending, and
-  /// [`poll_transmit`](Self::poll_transmit) retries it, as for the deferred close FIN.
-  /// The shutdown itself — the identifier, the rejections, the refused requests —
-  /// takes effect at once.
+  /// driver has provided our control stream's id and the leading SETTINGS transmit
+  /// has drained. It occupies its own dedicated slot rather than the byte transmit
+  /// ring, so a full ring or a flow-controlled request/response stream cannot delay
+  /// GOAWAY indefinitely, and [`poll_transmit`](Self::poll_transmit) schedules it
+  /// once the control stream is ready. The shutdown itself — the identifier, the
+  /// rejections, the refused requests — takes effect at once.
   ///
   /// Sent once: the identifier is fixed by the first call, which already sits above
   /// every request accepted, and a repeat returns it again and sends nothing. So
@@ -4744,8 +4816,7 @@ where
       self.accept_bound
     };
     self.local_goaway = Some(id);
-    self.goaway_pending = true;
-    self.try_send_goaway();
+    self.goaway_tx.arm(id);
     Ok(Some(id))
   }
 
@@ -5469,12 +5540,6 @@ fn write_control_settings(out: &mut [u8], settings: &Settings) -> Result<usize, 
   let mut at = write_type_byte(out, STREAM_TYPE_CONTROL)?;
   at = write_frame_header(out, at, FrameType::Settings, plen)?;
   copy_into(out, at, payload)
-}
-
-/// Writes a GOAWAY frame carrying `id` (RFC 9114 §7.2.6), for our control stream after
-/// its SETTINGS. At most 10 bytes, so it always fits a transmit slot.
-fn write_goaway_frame(out: &mut [u8], id: u64) -> Result<usize, Error> {
-  frame::encode_goaway(id, out).map_err(|_| too_large())
 }
 
 /// Bytes reserved at the front of a [`TX_CAP`] workspace for a prepended HEADERS

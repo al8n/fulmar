@@ -2412,7 +2412,7 @@ fn many_peer_resets_record_no_tombstones() {
   // the connection stays live, and crucially NONE is tombstoned.
   for &id in &ids {
     h.server
-      .handle_stream_reset(id, H3Error::RequestRejected.code());
+      .handle_stream_reset(id, H3Error::RequestCancelled.code());
     assert!(
       h.server.stream_is_gone(id),
       "each peer-reset stream is freed"
@@ -12532,6 +12532,11 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   assert!(!c.stream_is_gone(s0));
   assert_eq!(c.reset_tombstone_count(), 0);
   assert_eq!(
+    c.open_request(s4, &GET_REQUEST[..]),
+    Err(Error::Protocol(H3Error::StreamCreation)),
+    "parked cancel id stays fenced against reuse until its reset drains"
+  );
+  assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
       id: s4,
@@ -12611,13 +12616,13 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     !c.is_failed(),
     "burst of > RESET_CAP peer resets must not fail closed"
   );
-  // Overflow stream is already removed from `streams` on the heap tier and fenced in
-  // `pending_resets` until `poll_transmit` drains its reset.
+  // Parked cancellations stay accounted in `streams` until drained, while send/close
+  // APIs treat them as closed and GOAWAY refuses new opens.
   let overflow = rejected_ids[5];
   for id in rejected_ids {
     assert!(
       c.stream_is_gone(id),
-      "stream {} freed immediately",
+      "stream {} closed immediately",
       id.get()
     );
   }
@@ -12628,8 +12633,8 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   assert_eq!(c.finish(overflow), Err(Error::Closed));
   assert_eq!(
     c.open_request(overflow, &GET_REQUEST[..]),
-    Err(Error::Protocol(H3Error::StreamCreation)),
-    "overflow id stays fenced against reuse until its reset drains"
+    Err(Error::GoingAway),
+    "GOAWAY refuses any new open_request"
   );
   c.reset_stream(overflow, H3Error::ExcessiveLoad.code());
   c.handle_stream_fin(overflow);
@@ -12645,8 +12650,15 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
       other => panic!("unexpected transmit: {other:?}"),
     }
   }
-  reset_out.sort_by_key(|id| id.get());
-  assert_eq!(reset_out, rejected_ids);
+  assert_eq!(
+    reset_out, rejected_ids,
+    "all 6 cancellations must drain in strict FIFO arrival order"
+  );
+  assert_eq!(
+    c.streams.len(),
+    1,
+    "draining frees every parked slot, leaving only surviving s0"
+  );
   assert!(sibling_seen, "surviving sibling s0 DATA must transmit");
   for id in rejected_ids {
     assert!(c.stream_is_gone(id), "stream {} retired", id.get());
@@ -12986,10 +12998,24 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   assert_eq!(s.reset_tombstone_count(), 0);
   assert!(!s.is_failed());
 
-  // Case E: reserved/GREASE (0x21), unknown (0x9999), and connection-only (0x0109)
-  // reset codes are equivalent to `H3_NO_ERROR` per RFC 9114 §§8–8.1 and must preserve
-  // queued response DATA and FIN identically to literal 0x0100.
-  for code in [0x21u64, 0x40, 0x9999, H3Error::SettingsError.code()] {
+  // Case E: reserved/GREASE, unknown, server-only (including unsolicited
+  // `H3_REQUEST_REJECTED`, `H3_REQUEST_INCOMPLETE`, `H3_VERSION_FALLBACK`), CONNECT-only
+  // (`H3_CONNECT_ERROR`), and connection-only framing/control/QPACK reset codes are all
+  // equivalent to `H3_NO_ERROR` per RFC 9114 §§4.1.1, 8–8.1 and must preserve queued
+  // response DATA and FIN identically to literal 0x0100.
+  for code in [
+    0x21u64,
+    0x40,
+    0x9999,
+    H3Error::RequestRejected.code(),
+    H3Error::RequestIncomplete.code(),
+    0x010f,
+    0x0110,
+    H3Error::FrameUnexpected.code(),
+    H3Error::FrameError.code(),
+    H3Error::SettingsError.code(),
+    H3Error::QpackDecompressionFailed.code(),
+  ] {
     let mut s = general_server_handshaking_with_peer_settings();
     s.provide_stream(StreamRole::Request, s0);
     {
@@ -13028,6 +13054,46 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     }
     assert!(s.poll_transmit().is_none());
   }
+}
+
+#[test]
+fn pending_resets_displacement_preserves_required_fifo() {
+  // When `PendingResets` is full (`[BE(12), REQ(0), BE(16), BE(20)]`) and a newer
+  // required reset `REQ(4)` displaces `BE(12)` at slot 0, the displaced slot must be
+  // compacted and `REQ(4)` appended at the tail so `REQ(0)` still emits ahead of `REQ(4)`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+  s.provide_stream(StreamRole::Request, s0);
+  s.provide_stream(StreamRole::Request, s4);
+  assert_eq!(s.goaway(), Ok(Some(8)));
+  drain_transmits(&mut s);
+
+  // Fill slots: [BE(8), REQ(0), BE(12), BE(16)].
+  s.provide_stream(StreamRole::Request, StreamId::new(8));
+  s.reset_stream(s0, H3Error::ExcessiveLoad.code());
+  s.provide_stream(StreamRole::Request, StreamId::new(12));
+  s.provide_stream(StreamRole::Request, StreamId::new(16));
+  // Displace BE(8) with newer REQ(4).
+  s.reset_stream(s4, H3Error::MessageError.code());
+  assert!(!s.is_failed());
+
+  let mut required_resets = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    if let StreamKind::ResetStream { id, code } = t.kind()
+      && (id == s0 || id == s4)
+    {
+      required_resets.push((id, code));
+    }
+  }
+  assert_eq!(
+    required_resets,
+    std::vec![
+      (s0, H3Error::ExcessiveLoad.code()),
+      (s4, H3Error::MessageError.code()),
+    ],
+    "older required reset s0 must emit before newer s4 after displacing an earlier rejection"
+  );
 }
 
 #[test]

@@ -17,23 +17,29 @@
 use crate::event::StreamId;
 
 pub(crate) mod sealed {
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
   use crate::event::StreamId;
 
-  /// Crate-internal sealed supertrait for [`StreamStore`](super::StreamStore).
-  ///
-  /// On the bare `no_std`, no-alloc tier this also exposes checked O(1) direct slot
-  /// access by stable index so the connection can link and drain parked peer-reset
-  /// cancellations in FIFO order without rescanning surviving slots.
+  /// Unnameable, unconstructible capability token required to call crate-internal
+  /// slot-indexing methods on [`Sealed`]. Lives inside a `pub(crate)` module with a
+  /// private field so downstream code with `T: StreamStore<S>` cannot construct it
+  /// or invoke these methods.
+  pub struct StoreToken(());
+
+  impl StoreToken {
+    /// Mints the crate-internal capability token.
+    pub(crate) const fn new() -> Self {
+      Self(())
+    }
+  }
+
+  /// Crate-internal sealed supertrait for [`StreamStore`](super::StreamStore),
+  /// providing checked O(1) direct slot access by stable index on every storage tier
+  /// so the connection can maintain an in-place FIFO intrusive queue of parked
+  /// peer-reset cancellations without extra heap structures or surviving-prefix scans.
   pub trait Sealed<S> {
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    fn get_mut_indexed(&mut self, id: StreamId) -> Option<(usize, &mut S)>;
-
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    fn get_at_mut(&mut self, index: usize) -> Option<&mut S>;
-
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    fn remove_at(&mut self, index: usize) -> Option<(StreamId, S)>;
+    fn get_mut_indexed(&mut self, id: StreamId, token: StoreToken) -> Option<(usize, &mut S)>;
+    fn get_at_mut(&mut self, index: usize, token: StoreToken) -> Option<&mut S>;
+    fn remove_at(&mut self, index: usize, token: StoreToken) -> Option<(StreamId, S)>;
   }
 }
 
@@ -141,8 +147,11 @@ impl<'a, S, const N: usize> ArrayStore<'a, S, N> {
 }
 
 impl<S, const N: usize> sealed::Sealed<S> for ArrayStore<'_, S, N> {
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  fn get_mut_indexed(&mut self, id: StreamId) -> Option<(usize, &mut S)> {
+  fn get_mut_indexed(
+    &mut self,
+    id: StreamId,
+    _token: sealed::StoreToken,
+  ) -> Option<(usize, &mut S)> {
     self
       .slots
       .as_mut_slice()
@@ -154,8 +163,7 @@ impl<S, const N: usize> sealed::Sealed<S> for ArrayStore<'_, S, N> {
       })
   }
 
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  fn get_at_mut(&mut self, index: usize) -> Option<&mut S> {
+  fn get_at_mut(&mut self, index: usize, _token: sealed::StoreToken) -> Option<&mut S> {
     self
       .slots
       .as_mut_slice()
@@ -163,8 +171,7 @@ impl<S, const N: usize> sealed::Sealed<S> for ArrayStore<'_, S, N> {
       .and_then(|s| s.entry.as_mut().map(|(_, v)| v))
   }
 
-  #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-  fn remove_at(&mut self, index: usize) -> Option<(StreamId, S)> {
+  fn remove_at(&mut self, index: usize, _token: sealed::StoreToken) -> Option<(StreamId, S)> {
     let slot = self.slots.as_mut_slice().get_mut(index)?;
     let entry = slot.entry.take()?;
     self.len = self.len.saturating_sub(1);
@@ -274,7 +281,26 @@ cfg_heap! {
     }
   }
 
-  impl<S> sealed::Sealed<S> for SlabStore<S> {}
+  impl<S> sealed::Sealed<S> for SlabStore<S> {
+    fn get_mut_indexed(
+      &mut self,
+      id: StreamId,
+      _token: sealed::StoreToken,
+    ) -> Option<(usize, &mut S)> {
+      let k = *self.index.get(&id)?;
+      self.slab.get_mut(k).map(|(_, s)| (k, s))
+    }
+
+    fn get_at_mut(&mut self, index: usize, _token: sealed::StoreToken) -> Option<&mut S> {
+      self.slab.get_mut(index).map(|(_, s)| s)
+    }
+
+    fn remove_at(&mut self, index: usize, _token: sealed::StoreToken) -> Option<(StreamId, S)> {
+      let (id, s) = self.slab.try_remove(index)?;
+      self.index.remove(&id);
+      Some((id, s))
+    }
+  }
 
   impl<S> StreamStore<S> for SlabStore<S> {
     fn get(&self, id: StreamId) -> Option<&S> {

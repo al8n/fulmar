@@ -12414,8 +12414,8 @@ fn explicit_general_reset_emits_stop_sending_when_peer_open_and_suppresses_on_cl
 #[test]
 fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
   // Dropping request HEADERS before observation leaves a General server stream in
-  // `Idle` with `observed = false` (never delivered to the application). Clean peer FIN
-  // must reject the response half with `H3_REQUEST_REJECTED` (safe retry per RFC 9114
+  // `Idle` and unobserved (never delivered to the application). Clean peer FIN must
+  // reject the response half with `H3_REQUEST_REJECTED` (safe retry per RFC 9114
   // §4.1.1) and release the slot, with no tombstone and no `STOP_SENDING`.
   let mut s = general_server_handshaking_with_peer_settings();
   let s0 = StreamId::new(0);

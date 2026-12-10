@@ -1089,6 +1089,25 @@ where
     self.capacity_via_mut().saturating_sub(self.len) >= n
   }
 
+  /// Rebinds every live [`StreamKind::OpenRequest`] slot in the ring to
+  /// [`StreamKind::Existing`]`(id)` once the driver registers the allocated request
+  /// stream via `provide_stream`. Preserves `front` (including any partial-write
+  /// offset) so subsequent polls resume on `Existing(id)` and
+  /// [`purge_stream`](Self::purge_stream) drops any unwritten remainder if the
+  /// stream is reset.
+  pub(crate) fn bind_open_request(&mut self, id: StreamId) {
+    let capacity = self.capacity_via_mut();
+    for offset in 0..self.len.min(capacity) {
+      let index = wrap_add(self.head, offset, capacity);
+      if let Some(slot) = self.slots.get_mut(index)
+        && !slot.tombstone
+        && slot.kind == StreamKind::OpenRequest
+      {
+        slot.kind = StreamKind::Existing(id);
+      }
+    }
+  }
+
   /// Tombstones every queued [`StreamKind::OpenRequest`] transmit that has not yet
   /// opened a stream: every unpolled `OpenRequest`, plus an in-flight head that
   /// made zero progress (`consume(0)`) with `stream_allocated == false`. Preserves

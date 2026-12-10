@@ -10614,14 +10614,15 @@ fn goaway_preserves_a_zero_progress_connect_request_once_stream_is_allocated() {
     assert_eq!(t.kind(), StreamKind::OpenRequest);
     t.len()
   };
-  c.provide_stream(StreamRole::Request, StreamId::new(0));
+  let req_id = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, req_id);
   c.consume_transmit(0);
   assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
   {
     let t = c
       .poll_transmit()
       .expect("allocated stream still receives its HEADERS");
-    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
     assert_eq!(t.len(), total);
   }
   assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Ok(()));
@@ -11005,6 +11006,231 @@ fn peer_reset_or_fin_clears_pending_stop_sending_on_rejected_request() {
       id: r4,
       code: rejected
     })
+  );
+  assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn cancelled_partially_written_connect_emits_no_headers_after_reset() {
+  // Once `provide_stream` registers an allocated CONNECT stream, the outstanding
+  // `OpenRequest` transmit is bound to `Existing(id)`. A partial write followed by
+  // peer GOAWAY and `reset_stream(id, ..)` must purge the remaining HEADERS suffix so
+  // nothing is emitted after `RESET_STREAM`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  assert!(total > 2);
+  let req_id = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, req_id);
+  c.consume_transmit(1);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  c.reset_stream(req_id, 0x010c);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: req_id,
+      code: 0x010c
+    }),
+    "cancellation emits RESET_STREAM"
+  );
+  assert!(
+    c.poll_transmit().is_none(),
+    "purged CONNECT HEADERS suffix must not follow RESET_STREAM"
+  );
+
+  // Sibling: when not cancelled, the partial write resumes on `Existing(id)` with the
+  // exact unwritten byte offset preserved.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+  }
+  c.consume_transmit(2);
+  c.provide_stream(StreamRole::Request, req_id);
+  {
+    let t = c
+      .poll_transmit()
+      .expect("partial write resumes on Existing(id)");
+    assert_eq!(t.kind(), StreamKind::Existing(req_id));
+    assert_eq!(t.len(), total - 2);
+  }
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn local_client_goaway_withdraws_unstarted_connect_and_preserves_started() {
+  let control = StreamId::new(2);
+
+  // Case 1: unpolled `OpenRequest` queued before local `goaway()` is withdrawn so
+  // `poll_transmit` emits GOAWAY and never opens a CONNECT stream after it.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert!(
+    c.poll_transmit().is_none(),
+    "unpolled OpenRequest must not follow local GOAWAY"
+  );
+  assert!(!c.request_sent);
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+
+  // Case 2: polled `OpenRequest` with `consume_transmit(0)` before local `goaway()`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  c.consume_transmit(0);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert!(
+    c.poll_transmit().is_none(),
+    "zero-progress unallocated OpenRequest withdrawn on local GOAWAY"
+  );
+  assert!(!c.request_sent);
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+
+  // Case 3: local `goaway()` called while `OpenRequest` is lent, followed by
+  // `consume_transmit(0)` confirming zero progress with no stream allocated.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  c.consume_transmit(0);
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  assert!(
+    c.poll_transmit().is_none(),
+    "late zero-progress consume withdraws OpenRequest under local GOAWAY"
+  );
+  assert!(!c.request_sent);
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
+
+  // Case 4: partially written `OpenRequest` is preserved across local `goaway()`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, control);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  let total = {
+    let t = c.poll_transmit().expect("OpenRequest offered");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    t.len()
+  };
+  c.consume_transmit(1);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  {
+    let t = c.poll_transmit().expect("GOAWAY emitted first");
+    assert_eq!(t.kind(), StreamKind::Existing(control));
+    assert_eq!(t.bytes(), &[0x07, 0x01, 0x00]);
+  }
+  {
+    let t = c
+      .poll_transmit()
+      .expect("partially written CONNECT resumes after local GOAWAY");
+    assert_eq!(t.kind(), StreamKind::OpenRequest);
+    assert_eq!(t.len(), total - 1);
+  }
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn misplaced_goaway_on_general_request_stream_fails_connection() {
+  // RFC 9114 §7.2.6: GOAWAY on a stream other than the control stream is a connection
+  // error of type H3_FRAME_UNEXPECTED in General mode as well as Tunnel mode, both on
+  // explicit iteration (`next`) and on iterator drop (`drain_for_errors`).
+  let goaway = goaway_frame(0);
+  let mut scratch = std::vec![0u8; 256];
+
+  // Client General — explicit `next()`.
+  let mut c = general_client_after_peer_settings();
+  let req = StreamId::new(0);
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c
+      .handle_stream(req, &goaway, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(c.is_failed(), "General client must fail the connection");
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(c.poll_transmit().is_none(), "no stream reset on Failed");
+  assert_eq!(
+    c.open_request(StreamId::new(4), &GET_REQUEST[..]),
+    Err(Error::Closed),
+    "failed client cannot open more requests"
+  );
+
+  // Client General — dropped iterator without calling `next()`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(req, &GET_REQUEST[..]).expect("open request");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c
+      .handle_stream(req, &goaway, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(c.is_failed(), "drop path must fail the connection");
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(c.poll_transmit().is_none());
+  assert_eq!(
+    c.open_request(StreamId::new(4), &GET_REQUEST[..]),
+    Err(Error::Closed)
+  );
+
+  // Server General sibling — explicit `next()` and dropped iterator.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let mut frames = s
+      .handle_stream(accepted, &goaway, &mut scratch)
+      .expect("iterator built");
+    assert_eq!(frames.next().err(), Some(H3Error::FrameUnexpected));
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
+  );
+  assert!(s.poll_transmit().is_none());
+
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  {
+    let _frames = s
+      .handle_stream(accepted, &goaway, &mut scratch)
+      .expect("iterator built");
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::FrameUnexpected))
   );
   assert!(s.poll_transmit().is_none());
 }

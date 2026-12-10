@@ -946,6 +946,139 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     Some(StreamKind::Existing(accepted)),
     "accepted DATA gets a turn after the bounded rejection burst"
   );
+
+  // Bare client: cancelled partially written CONNECT emits no HEADERS after RESET_STREAM.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut client = BorrowedConnection::<Client>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    client.open_with(REQUEST_HEADERS).expect("open_with");
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::OpenRequest)
+    );
+    let req_id = StreamId::new(0);
+    client.provide_stream(StreamRole::Request, req_id);
+    client.consume_transmit(1);
+    let goaway: &[u8] = &[0x07, 0x01, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), goaway, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    client.reset_stream(req_id, 0x010c);
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: req_id,
+        code: 0x010c
+      })
+    );
+    assert!(
+      client.poll_transmit().is_none(),
+      "purged CONNECT HEADERS suffix must not follow RESET_STREAM on bare tier"
+    );
+  }
+
+  // Bare client: local goaway() withdraws queued unstarted OpenRequest.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut client = BorrowedConnection::<Client>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let control = StreamId::new(2);
+    client.provide_stream(StreamRole::ControlOut, control);
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    client.open_with(REQUEST_HEADERS).expect("open_with");
+    assert_eq!(client.goaway(), Ok(Some(0)));
+    let goaway_ok = {
+      let t = client.poll_transmit().expect("GOAWAY emitted");
+      t.kind() == StreamKind::Existing(control) && t.bytes() == [0x07, 0x01, 0x00]
+    };
+    assert!(goaway_ok);
+    assert!(
+      client.poll_transmit().is_none(),
+      "unstarted OpenRequest withdrawn on local GOAWAY on bare tier"
+    );
+  }
+
+  // Bare General client: misplaced GOAWAY on a request stream fails the connection on drop.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let get: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      (":authority", "example.com"),
+    ];
+    let req = StreamId::new(0);
+    client.open_request(req, get).expect("open_request");
+    while client.poll_transmit().is_some() {}
+    let goaway: &[u8] = &[0x07, 0x01, 0x00];
+    {
+      let _frames = client
+        .handle_stream(req, goaway, &mut scratch)
+        .expect("iterator built");
+    }
+    assert!(client.is_failed());
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::ConnError(H3Error::FrameUnexpected))
+    );
+    assert!(client.poll_transmit().is_none());
+  }
 }
 
 #[test]

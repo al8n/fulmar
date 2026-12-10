@@ -809,19 +809,18 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   /// decision point shared by [`Frames::next`] and
   /// [`drain_for_errors`](Self::drain_for_errors) so the two paths cannot drift:
   ///
-  /// - the CONNECT **tunnel** stream ([`is_tunnel`](Self::is_tunnel)): the error is
-  ///   connection-fatal (one tunnel = one connection), routed through
-  ///   [`Phase::fail_into`] — phase → `Failed`, `close_pending` cleared, the stale
-  ///   event queue cleared, exactly one terminal `ConnError` recorded — exactly as
-  ///   before this scoping existed, keeping every tunnel assertion green.
-  /// - a **general** (non-tunnel) request stream: the error is a STREAM error
+  /// - the CONNECT **tunnel** stream (`is_tunnel`), OR a connection-level frame-placement
+  ///   / push-ID violation ([`H3Error::FrameUnexpected`] per RFC 9114 §4.1 / §7.2.3–§7.2.8,
+  ///   [`H3Error::IdError`] per RFC 9114 §7.2.5 / §8.1): the error is connection-fatal in
+  ///   both modes, routed through [`Phase::fail_into`] — phase → `Failed`, `close_pending`
+  ///   cleared, the stale event queue cleared, exactly one terminal `ConnError` recorded.
+  /// - any other error on a **general** (non-tunnel) request stream: a STREAM error
   ///   (RFC 9114 §4.1.2 — a malformed message / validator violation / premature DATA
-  ///   / frame-placement on one request stream). It resets ONLY that stream, leaving
-  ///   the connection and every other stream live. The carrier holds per-entry
-  ///   borrows, not `streams` / `tx`, so it records `(id, code)` into `pending_reset`
-  ///   (the stream-scoped twin of `conn_error`); the next `&mut self` API entry
-  ///   materializes the real [`reset_stream`](Connection::reset_stream). The
-  ///   connection `phase` is UNCHANGED.
+  ///   on one request stream). It resets ONLY that stream, leaving the connection and
+  ///   every other stream live. The carrier holds per-entry borrows, not `streams` /
+  ///   `tx`, so it records `(id, code)` into `pending_reset` (the stream-scoped twin of
+  ///   `conn_error`); the next `&mut self` API entry materializes the real
+  ///   [`reset_stream`](Connection::reset_stream). The connection `phase` is UNCHANGED.
   ///
   /// The caller still returns the `Err(error)` so the driver learns the code; only
   /// the connection-level effect differs by scope. Operates on `&mut self` (no `items`
@@ -830,7 +829,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   where
     EventBuf: AsMut<[Option<Event>]>,
   {
-    if self.is_tunnel {
+    if self.is_tunnel || matches!(error, H3Error::FrameUnexpected | H3Error::IdError) {
       Phase::fail_into(
         self.phase,
         self.close_pending,
@@ -2886,8 +2885,13 @@ where
     }
     // On a `Tunnel` connection the first registered request id names the single CONNECT
     // tunnel slot. A `General` connection records no tunnel pointer (per-stream scoped).
+    // Bind any outstanding `OpenRequest` transmit to `Existing(id)` so a partial write
+    // resumes on this stream and a later `reset_stream(id, ..)` purges its remainder.
     if Mo::IS_TUNNEL && self.tunnel_id.is_none() {
       self.tunnel_id = Some(id);
+      if Ro::IS_CLIENT {
+        self.tx.bind_open_request(id);
+      }
     }
     // An accepted request: a server's GOAWAY must stay above it (see `goaway`), however
     // long ago the request completed, so the bound only grows. A request on the last
@@ -3029,6 +3033,9 @@ where
     // Purge the stream's queued DATA/FIN so `poll` never yields stale same-stream bytes;
     // decoupled from the abort, which emits from the channel below.
     self.tx.purge_stream(id);
+    if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+      self.last_tx = LastTransmit::None;
+    }
     if !self.pending_resets.record(id, code) {
       self.fail(H3Error::ExcessiveLoad);
     }
@@ -3070,6 +3077,9 @@ where
       // ahead of (or after) the abort. Decoupled from emission — purging here does not
       // gate the abort, which `poll_transmit` emits from the channel regardless.
       self.tx.purge_stream(id);
+      if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+        self.last_tx = LastTransmit::None;
+      }
       // Tombstone the freed request id so its late buffered bytes are absorbed rather
       // than re-classified as a fresh inbound uni stream (see `reset_tombstones`) —
       // except a request rejected after our GOAWAY, which the fixed cutoff recognises
@@ -3132,10 +3142,25 @@ where
     EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
   {
-    if Mo::IS_TUNNEL {
+    if Mo::IS_TUNNEL || matches!(error, H3Error::FrameUnexpected | H3Error::IdError) {
       self.fail(error);
     } else {
       self.reset_stream(id, error.code());
+    }
+  }
+
+  /// Withdraws any queued or zero-progress unallocated [`StreamKind::OpenRequest`]
+  /// once shutdown has begun (peer GOAWAY or local [`goaway`](Self::goaway)), leaving
+  /// allocated or partially written CONNECT requests intact.
+  fn withdraw_unstarted_open_requests(&mut self)
+  where
+    TxBuf: AsMut<[u8]>,
+  {
+    if Ro::IS_CLIENT && self.tx.withdraw_open_requests(self.tunnel_id.is_some()) > 0 {
+      self.request_sent = false;
+      if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+        self.last_tx = LastTransmit::None;
+      }
     }
   }
 
@@ -3217,12 +3242,7 @@ where
     }
     if fed.goaway.is_some() {
       self.goaway_event_due = true;
-      if Ro::IS_CLIENT && self.tx.withdraw_open_requests(self.tunnel_id.is_some()) > 0 {
-        self.request_sent = false;
-        if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
-          self.last_tx = LastTransmit::None;
-        }
-      }
+      self.withdraw_unstarted_open_requests();
     }
     Ok(())
   }
@@ -4096,11 +4116,12 @@ where
       LastTransmit::GoAway => self.goaway_tx.consume(n),
       LastTransmit::Ring => {
         self.tx.consume(n);
-        // If GOAWAY arrived while an unstarted `OpenRequest` was lent and the
-        // driver now reports zero progress with no stream allocated, withdraw it
-        // rather than offering it again after GOAWAY (RFC 9114 §5.2).
+        // If shutdown has begun (peer GOAWAY or local `goaway()`) while an unstarted
+        // `OpenRequest` was lent and the driver now reports zero progress with no stream
+        // allocated, withdraw it rather than offering it again after shutdown
+        // (RFC 9114 §5.2).
         if Ro::IS_CLIENT
-          && self.ctrl.goaway.is_some()
+          && self.going_away()
           && self.tunnel_id.is_none()
           && self.tx.withdraw_unstarted_front_open_request()
         {
@@ -4817,6 +4838,7 @@ where
     };
     self.local_goaway = Some(id);
     self.goaway_tx.arm(id);
+    self.withdraw_unstarted_open_requests();
     Ok(Some(id))
   }
 

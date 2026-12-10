@@ -244,6 +244,24 @@ impl PendingResets {
     out
   }
 
+  /// Marks `id`'s deferred reset as reconciled (if present and not yet reconciled)
+  /// without touching any other stream's pending reset. Returns `true` iff `id` had
+  /// an unreconciled entry.
+  pub(crate) fn take_unreconciled_for(&mut self, id: StreamId) -> bool {
+    for reset in self
+      .slots
+      .iter_mut()
+      .take(self.len.min(RESET_CAP))
+      .flatten()
+    {
+      if reset.id == id && !reset.reconciled {
+        reset.reconciled = true;
+        return true;
+      }
+    }
+    false
+  }
+
   /// Records a deferred REQUIRED abort for `id` with `code` — `RESET_STREAM` followed by
   /// `STOP_SENDING` (RFC 9114 §4.1.1) — DEDUPED by id (FIRST code wins): a no-op
   /// returning `true` if `id` is already recorded. Marked unreconciled so the next

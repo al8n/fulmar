@@ -1530,6 +1530,58 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       })
     );
     assert!(server.poll_transmit().is_none());
+
+    // Case C: all 4 bare tombstones (`4, 8, 12, 20`) are full again, `s24` is accepted
+    // and `late` (`104`) is rejected by GOAWAY, then `s24` hits an unreconciled deferred
+    // reset. Neither `handle_stream_stopped(late)`, a duplicate disposal on `0`, nor
+    // peer close callbacks on `late` may touch `s24` or fail the connection; once an
+    // occupied tombstone (`4`) is disposed, `s24` reconciles and drains with its original
+    // code alongside `late`'s `ResetStream`.
+    let s24 = StreamId::new(24);
+    server.provide_stream(StreamRole::Request, s24);
+    assert_eq!(server.goaway(), Ok(Some(104)));
+    let late = StreamId::new(104);
+    server.provide_stream(StreamRole::Request, late);
+    {
+      let mut frames = server
+        .handle_stream(s24, &req_wire[..req_len], &mut scratch)
+        .expect("iterator");
+      assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+    }
+    server.handle_stream_stopped(late);
+    server.handle_stream_stopped(StreamId::new(0));
+    server.handle_stream_reset(late, 0x010c);
+    server.handle_stream_fin(late);
+    assert_eq!(
+      server.poll_event(),
+      None,
+      "unrelated GOAWAY or duplicate disposal must not overflow bare tombstones"
+    );
+    server.handle_stream_stopped(StreamId::new(4));
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s24,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::StopSending {
+        id: s24,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: late,
+        code: H3Error::RequestRejected.code()
+      })
+    );
+    assert!(server.poll_transmit().is_none());
+    assert_eq!(server.poll_event(), None);
   }
 
   // Bare 1-slot General client: dropping `Frames` on a valid bodyless 200 response

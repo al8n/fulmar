@@ -3558,51 +3558,23 @@ where
   /// `streams` / the transmit ring / `reset_tombstones`, ONE-SHOT per reset, WITHOUT
   /// emitting (or removing) any abort. For each unreconciled deferred carrier reset it
   /// frees the [`StreamStore`] slot (clearing the tunnel-slot pointer `tunnel_id` if it
-  /// matched), purges the stream's already-queued DATA/FIN from the ring, and records a
-  /// reset tombstone. Marking each entry reconciled ensures a later `poll_transmit` can
-  /// never recreate a tombstone that peer FIN / RESET already cleared.
+  /// matched), purges the stream's already-queued DATA/FIN from the ring, and — unless
+  /// the entry's peer half already ended (`peer_closed || peer_fin_pending`) or `id` was
+  /// rejected by our GOAWAY — records its reset tombstone (clearing `STOP_SENDING` if
+  /// `peer_done`). Marking each entry reconciled ensures a later `poll_transmit` can
+  /// never recreate a tombstone that peer FIN / RESET / disposal already cleared.
   ///
-  /// Run at the head of every `&mut self` entry that can observe the effect —
-  /// [`handle_stream`](Self::handle_stream), [`poll_transmit`](Self::poll_transmit), the
-  /// send guards — so a stream the lending [`Frames`] carrier condemned (it holds only
-  /// disjoint per-entry borrows, not `streams` / `tx`, so it could only record the abort)
-  /// reads as GONE before the driver looks.
+  /// Run at the head of `&mut self` entries that observe connection-wide reset effects
+  /// ([`handle_stream`](Self::handle_stream), [`poll_transmit`](Self::poll_transmit),
+  /// [`provide_stream`](Self::provide_stream), the send guards) — per-stream close and
+  /// disposal callbacks use [`reconcile_closing_stream`](Self::reconcile_closing_stream)
+  /// instead so closing one stream never triggers an unrelated bare-tier tombstone
+  /// overflow.
   fn reconcile_pending_resets(&mut self)
   where
     TxBuf: AsMut<[u8]>,
     EventBuf: AsMut<[Option<Event>]>,
   {
-    let _ = self.reconcile_pending_resets_with_closing(None);
-  }
-
-  /// Reconciles any NOT-YET-RECONCILED entries in `pending_resets`, optionally
-  /// taking a `closing` stream ID whose peer just sent FIN or `RESET_STREAM`:
-  ///
-  /// 1. If `closing` already holds a reset tombstone, clear it FIRST (freeing a
-  ///    bare-tier tombstone slot before any other deferred reset inserts one) and
-  ///    clear any pending `STOP_SENDING` for `closing` (keeping `RESET_STREAM`).
-  /// 2. For each unreconciled deferred reset `id`: free its store slot, purge its
-  ///    queued transmits, and — unless `Some(id) == closing`, the entry's peer half
-  ///    already ended (`peer_closed || peer_fin_pending`), or `id` was rejected by
-  ///    our GOAWAY — record its reset tombstone. When `Some(id) == closing` or
-  ///    `peer_done`, clear any pending `STOP_SENDING` for `id` while preserving its
-  ///    queued `RESET_STREAM` and original error code.
-  ///
-  /// Returns `true` iff `closing` matched an already-tombstoned or just-reconciled
-  /// locally-reset request stream (so the peer-close callback absorbs it and returns).
-  fn reconcile_pending_resets_with_closing(&mut self, closing: Option<StreamId>) -> bool
-  where
-    TxBuf: AsMut<[u8]>,
-    EventBuf: AsMut<[Option<Event>]>,
-  {
-    let mut closing_absorbed = false;
-    if let Some(cid) = closing
-      && self.reset_tombstones.contains(cid)
-    {
-      self.clear_reset_tombstone(cid);
-      self.pending_resets.clear_stop(cid);
-      closing_absorbed = true;
-    }
     // Snapshot and mark unreconciled ids first so the per-id `&mut self` store / ring /
     // tombstone calls below do not hold a borrow of `pending_resets`. At most
     // `RESET_CAP` ids; the aborts stay recorded for `poll_transmit` to emit.
@@ -3620,19 +3592,55 @@ where
       if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
         self.last_tx = LastTransmit::None;
       }
-      let is_closing = closing == Some(id);
-      let peer_done = is_closing || matches!(removed, Some(r) if !r.peer_open);
+      let peer_done = matches!(removed, Some(r) if !r.peer_open);
       if peer_done {
         self.pending_resets.clear_stop(id);
-      }
-      if is_closing {
-        closing_absorbed = true;
       }
       if !peer_done && !self.rejected_by_goaway(id) {
         self.tombstone_reset(id);
       }
     }
-    closing_absorbed
+  }
+
+  /// Reconciles ONLY `id` when its receive half ends or is locally disposed
+  /// ([`handle_stream_fin`](Self::handle_stream_fin),
+  /// [`handle_stream_reset`](Self::handle_stream_reset), or
+  /// [`handle_stream_stopped`](Self::handle_stream_stopped)), leaving unrelated streams'
+  /// deferred resets pending so closing or disposing one stream (including a GOAWAY
+  /// rejection or duplicate callback) can never trigger a bare-tier tombstone overflow
+  /// for another stream:
+  ///
+  /// 1. If `id` holds a reset tombstone, clear it and any pending `STOP_SENDING` for
+  ///    `id` (preserving any queued `RESET_STREAM`).
+  /// 2. If `id` itself has an unreconciled deferred reset, free its store slot, purge
+  ///    its queued transmits, and clear any pending `STOP_SENDING` without inserting a
+  ///    tombstone (preserving its queued `RESET_STREAM` and original error code).
+  ///
+  /// Returns `true` iff `id` matched an existing tombstone or unreconciled deferred
+  /// reset (so the caller absorbs it and returns).
+  fn reconcile_closing_stream(&mut self, id: StreamId) -> bool
+  where
+    TxBuf: AsMut<[u8]>,
+  {
+    let mut absorbed = false;
+    if self.reset_tombstones.contains(id) {
+      self.clear_reset_tombstone(id);
+      self.pending_resets.clear_stop(id);
+      absorbed = true;
+    }
+    if self.pending_resets.take_unreconciled_for(id) {
+      let removed = self.remove_stream(id);
+      if removed.is_some() && self.tunnel_id == Some(id) {
+        self.tunnel_id = None;
+      }
+      self.tx.purge_stream(id);
+      if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+        self.last_tx = LastTransmit::None;
+      }
+      self.pending_resets.clear_stop(id);
+      absorbed = true;
+    }
+    absorbed
   }
 
   /// Records a reset BIDIRECTIONAL request `id` as a tombstone so its late buffered bytes
@@ -4873,14 +4881,10 @@ where
     if self.phase.is_failed() {
       return;
     }
-    // Reconcile any deferred stream-scoped reset FIRST while passing `Some(id)` so:
-    // - if `id` already holds a reset tombstone, its slot is freed BEFORE any other
-    //   deferred reset inserts a tombstone (preventing bare-tier overflow) and any
-    //   pending `STOP_SENDING` is cleared;
-    // - if `id` itself has an unreconciled deferred reset, it is freed and purged
-    //   WITHOUT creating a tombstone (peer RESET already ended the peer's send half),
-    //   suppressing `STOP_SENDING` while preserving `RESET_STREAM` and its original code.
-    if self.reconcile_pending_resets_with_closing(Some(id)) || self.phase.is_failed() {
+    // Reconcile ONLY `id` if it already holds a reset tombstone or an unreconciled
+    // deferred reset, leaving unrelated streams' deferred resets pending so closing one
+    // stream (or a GOAWAY-rejected / duplicate ID) cannot overflow bare tombstones.
+    if self.reconcile_closing_stream(id) {
       return;
     }
     // The peer reset a request stream we rejected after our GOAWAY: the peer's
@@ -4985,13 +4989,12 @@ where
   /// non-request streams.
   pub fn handle_stream_stopped(&mut self, id: StreamId)
   where
-    EventBuf: AsMut<[Option<Event>]>,
     TxBuf: AsMut<[u8]>,
   {
     if self.phase.is_failed() {
       return;
     }
-    if self.reconcile_pending_resets_with_closing(Some(id)) || self.phase.is_failed() {
+    if self.reconcile_closing_stream(id) {
       return;
     }
     if self.rejected_by_goaway(id) {
@@ -5058,11 +5061,10 @@ where
     if self.phase.is_failed() {
       return;
     }
-    // Reconcile any deferred stream-scoped reset FIRST while passing `Some(id)` so an
-    // existing tombstone for `id` is freed before any other deferred reset inserts one,
-    // and an unreconciled deferred reset on `id` itself is finalized without creating a
-    // tombstone (suppressing `STOP_SENDING` while preserving `RESET_STREAM`).
-    if self.reconcile_pending_resets_with_closing(Some(id)) || self.phase.is_failed() {
+    // Reconcile ONLY `id` if it already holds a reset tombstone or an unreconciled
+    // deferred reset, leaving unrelated streams' deferred resets pending so closing one
+    // stream (or a GOAWAY-rejected / duplicate ID) cannot overflow bare tombstones.
+    if self.reconcile_closing_stream(id) {
       return;
     }
     // The FIN of a request stream rejected after our GOAWAY: the peer's sending half

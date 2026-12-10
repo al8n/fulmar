@@ -1248,9 +1248,9 @@ where
   /// stream, so the queue must yield no further `id` bytes.
   ///
   /// Returns `true` iff any **uncompleted** same-stream transmit was discarded —
-  /// excluding an in-flight head slot that the driver already completed via `consume`
-  /// (such as a zero-byte FIN after `consume_transmit(0)`), which the next `reclaim`
-  /// would simply retire.
+  /// excluding an already-yielded head slot that [`reclaim`](Self::reclaim) would
+  /// simply retire (either implicitly acknowledged with `!consume_seen` or explicitly
+  /// completed via `consume` with `consumed >= slot_total`, such as a zero-byte FIN).
   pub(crate) fn purge_stream(&mut self, id: StreamId) -> bool {
     let capacity = self.capacity_via_mut();
     debug_assert!(capacity <= TX_N);
@@ -1265,7 +1265,7 @@ where
         let head_completed = offset == 0
           && matches!(
             self.front,
-            Some(f) if f.consume_seen && f.consumed >= slot_total(slot)
+            Some(f) if !f.consume_seen || f.consumed >= slot_total(slot)
           );
         slot.tombstone = true;
         clear_slot_body(slot);

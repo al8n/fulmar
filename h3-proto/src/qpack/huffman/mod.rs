@@ -36,9 +36,7 @@ pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
   let mut nbits: u32 = 0;
   let mut written: usize = 0;
   let mut node = HUFFMAN_ROOT;
-  let mut rest = input;
-  while let Some((&byte, tail)) = rest.split_first() {
-    rest = tail;
+  for &byte in input {
     for shift in (0..8u32).rev() {
       let bit = u32::from(byte.wrapping_shr(shift) & 1);
       acc = acc.wrapping_shl(1) | bit;
@@ -54,14 +52,7 @@ pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
             return Err(QpackError::HuffmanEos);
           }
           let Some(slot) = out.get_mut(written) else {
-            return Err(validate_after_overflow(
-              sym,
-              byte,
-              shift,
-              tail,
-              written,
-              out.len(),
-            ));
+            return Err(validate_overflow(input, out.len()));
           };
           // sym is 0..=255 here (256 handled above), so this conversion never fails.
           *slot = u8::try_from(sym).map_err(|_| QpackError::HuffmanInvalid)?;
@@ -84,47 +75,39 @@ pub fn decode(input: &[u8], out: &mut [u8]) -> Result<usize, QpackError> {
   Ok(written)
 }
 
-/// Validates every remaining bit and trailing padding after `out` ran out of space
-/// on `sym` at bit `done_shift` of `cur_byte`, keeping the normal `decode` hot loop
-/// free of overflow tracking overhead.
+/// Validates the full Huffman-coded `input` without writing output once `out` ran out
+/// of capacity, keeping the normal `decode` hot loop identical to the non-overflowing
+/// fast path while never masking a wire Huffman error behind `QpackError::Buffer`.
 #[cold]
 #[inline(never)]
-fn validate_after_overflow(
-  sym: usize,
-  cur_byte: u8,
-  done_shift: u32,
-  tail: &[u8],
-  written: usize,
-  out_len: usize,
-) -> QpackError {
-  if u8::try_from(sym).is_err() {
-    return QpackError::HuffmanInvalid;
-  }
+fn validate_overflow(input: &[u8], out_len: usize) -> QpackError {
   let mut acc: u32 = 0;
   let mut nbits: u32 = 0;
+  let mut total: usize = 0;
   let mut node = HUFFMAN_ROOT;
-  let mut total = written.saturating_add(1);
-  for shift in (0..done_shift).rev() {
-    if let Err(e) = step_validate_bit(
-      u32::from(cur_byte.wrapping_shr(shift) & 1),
-      &mut acc,
-      &mut nbits,
-      &mut node,
-      &mut total,
-    ) {
-      return e;
-    }
-  }
-  for &byte in tail {
+  for &byte in input {
     for shift in (0..8u32).rev() {
-      if let Err(e) = step_validate_bit(
-        u32::from(byte.wrapping_shr(shift) & 1),
-        &mut acc,
-        &mut nbits,
-        &mut node,
-        &mut total,
-      ) {
-        return e;
+      let bit = u32::from(byte.wrapping_shr(shift) & 1);
+      acc = acc.wrapping_shl(1) | bit;
+      nbits = nbits.saturating_add(1);
+      if nbits > 30 {
+        return QpackError::HuffmanInvalid;
+      }
+      match generated::step(node, bit) {
+        HuffmanStep::Node(next) => node = next,
+        HuffmanStep::Symbol(sym) => {
+          if sym == 256 {
+            return QpackError::HuffmanEos;
+          }
+          if u8::try_from(sym).is_err() {
+            return QpackError::HuffmanInvalid;
+          }
+          total = total.saturating_add(1);
+          node = HUFFMAN_ROOT;
+          acc = 0;
+          nbits = 0;
+        }
+        HuffmanStep::Invalid => return QpackError::HuffmanInvalid,
       }
     }
   }
@@ -132,36 +115,4 @@ fn validate_after_overflow(
     return QpackError::HuffmanPadding;
   }
   QpackError::Buffer(BufferTooSmallDetail::new(total, out_len))
-}
-
-#[inline]
-fn step_validate_bit(
-  bit: u32,
-  acc: &mut u32,
-  nbits: &mut u32,
-  node: &mut u16,
-  total: &mut usize,
-) -> Result<(), QpackError> {
-  *acc = acc.wrapping_shl(1) | bit;
-  *nbits = nbits.saturating_add(1);
-  if *nbits > 30 {
-    return Err(QpackError::HuffmanInvalid);
-  }
-  match generated::step(*node, bit) {
-    HuffmanStep::Node(next) => *node = next,
-    HuffmanStep::Symbol(sym) => {
-      if sym == 256 {
-        return Err(QpackError::HuffmanEos);
-      }
-      if u8::try_from(sym).is_err() {
-        return Err(QpackError::HuffmanInvalid);
-      }
-      *total = total.saturating_add(1);
-      *node = HUFFMAN_ROOT;
-      *acc = 0;
-      *nbits = 0;
-    }
-    HuffmanStep::Invalid => return Err(QpackError::HuffmanInvalid),
-  }
-  Ok(())
 }

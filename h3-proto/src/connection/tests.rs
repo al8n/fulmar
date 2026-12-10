@@ -13375,3 +13375,123 @@ fn general_client_incomplete_response_fin_emits_message_error() {
   );
   assert!(s.poll_transmit().is_none());
 }
+
+#[test]
+fn parked_peer_cancellations_are_bounded_independent_of_stream_credit() {
+  // On heap tiers (`SlabStore`), parked peer-reset cancellations must stay bounded by
+  // `MAX_PENDING_PEER_CANCELS` even if QUIC returns stream credit and new streams open
+  // faster than `poll_transmit` drains cancellations.
+  let cap = usize::from(MAX_PENDING_PEER_CANCELS);
+  let cap_u64 = u64::from(MAX_PENDING_PEER_CANCELS);
+
+  // Up to the exact bound: survives and drains every cancellation in strict FIFO order.
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..cap_u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    s.handle_stream_reset(id, H3Error::RequestCancelled.code());
+  }
+  assert!(!s.is_failed());
+  assert_eq!(s.streams.len(), cap);
+  assert_eq!(s.cancel_len, MAX_PENDING_PEER_CANCELS);
+  let mut drained = Vec::new();
+  while let Some(t) = s.poll_transmit() {
+    match t.kind() {
+      StreamKind::ResetStream { id, code } => {
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        drained.push(id);
+      }
+      other => panic!("unexpected transmit: {other:?}"),
+    }
+  }
+  let expected: Vec<StreamId> = (0..cap_u64).map(|i| StreamId::new(i * 4)).collect();
+  assert_eq!(drained, expected);
+  assert!(s.streams.is_empty());
+  assert_eq!(s.cancel_len, 0);
+  assert!(!s.is_failed());
+
+  // One past the bound: fails closed with `H3_EXCESSIVE_LOAD` without retaining the
+  // overflowing slot.
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..=cap_u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    s.handle_stream_reset(id, H3Error::RequestCancelled.code());
+  }
+  assert!(s.is_failed());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::ConnError(H3Error::ExcessiveLoad))
+  );
+  assert!(s.poll_transmit().is_none());
+  assert_eq!(
+    s.streams.len(),
+    cap,
+    "overflowing cancellation must not grow retained slots past MAX_PENDING_PEER_CANCELS"
+  );
+}
+
+#[test]
+fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
+  // A driver that applies an already-yielded zero-byte FIN and relies on the next
+  // `poll_transmit` for implicit acknowledgment must observe the exact same transmit
+  // sequence across an intervening peer reset as one that explicitly called
+  // `consume_transmit(0)`: no redundant `RESET_STREAM(H3_REQUEST_CANCELLED)`, and the
+  // queued sibling transmit still drains next.
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+
+  for explicit_consume in [false, true] {
+    let mut c = general_client_after_peer_settings();
+    c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+    c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+    assert_eq!(drain_transmits(&mut c), 2);
+    c.finish(s4).expect("finish s4");
+    c.send_data_on(s0, bytes::Bytes::from_static(b"sibling"))
+      .expect("queue s0");
+    {
+      let t = c.poll_transmit().expect("FIN offered");
+      assert_eq!(t.kind(), StreamKind::Existing(s4));
+      assert!(t.fin() && t.is_empty());
+    }
+    if explicit_consume {
+      c.consume_transmit(0);
+    }
+    c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+    assert!(c.stream_is_gone(s4));
+    assert!(!c.stream_is_gone(s0));
+    assert_eq!(c.reset_tombstone_count(), 0);
+    assert!(!c.is_failed());
+    assert_eq!(
+      c.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::Existing(s0)),
+      "already-yielded FIN must not trigger redundant reset (explicit_consume={explicit_consume})"
+    );
+    assert!(c.poll_transmit().is_none());
+  }
+
+  // Contrast: a FIN still queued behind a sibling transmit (never yielded) MUST still
+  // schedule `RESET_STREAM(H3_REQUEST_CANCELLED)` when the peer resets `s4`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  c.send_data_on(s0, bytes::Bytes::from_static(b"sibling"))
+    .expect("queue s0");
+  c.finish(s4).expect("queue s4 FIN behind s0");
+  {
+    let t = c.poll_transmit().expect("s0 DATA offered");
+    assert_eq!(t.kind(), StreamKind::Existing(s0));
+  }
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    }),
+    "unpolled queued FIN must still emit RESET_STREAM(H3_REQUEST_CANCELLED)"
+  );
+  assert!(c.poll_transmit().is_none());
+}

@@ -2142,6 +2142,14 @@ enum SendGuard<T> {
 /// has work ready (one complete reset+stop pair).
 const RESET_SIGNAL_BURST: u8 = 2;
 
+/// Maximum parked peer-reset cancellations (`CancelPending` slots) retained in
+/// `streams` awaiting `poll_transmit`, independent of transport stream credit.
+/// Exceeding this bound fails the connection closed with [`H3Error::ExcessiveLoad`]
+/// (matching `PendingResets` and bare `ResetTombstones`), capping retained slot memory
+/// on dynamically-growing heap `SlabStore` builds even if transport closures return
+/// stream credit faster than the driver polls transmits.
+const MAX_PENDING_PEER_CANCELS: u16 = 256;
+
 /// Which transmit source the most recent [`Connection::poll_transmit`] lent, so
 /// [`Connection::consume_transmit`] and the next `poll_transmit`'s implicit
 /// acknowledgment apply only to the transmit actually returned.
@@ -2476,6 +2484,9 @@ pub struct Connection<
   /// with zero secondary heap queues, and leaves all `pending_resets` inline slots free.
   cancel_head: Option<core::num::NonZeroUsize>,
   cancel_tail: Option<core::num::NonZeroUsize>,
+  /// Number of parked `CancelPending` slots currently linked in `cancel_head`..`cancel_tail`,
+  /// bounded at [`MAX_PENDING_PEER_CANCELS`] across every storage tier.
+  cancel_len: u16,
   /// Fair 1:1 alternation toggle when BOTH `pending_resets` (required) and the
   /// peer-cancellation list have work ready, preventing steady arrivals in either
   /// channel from starving older entries in the other.
@@ -2717,6 +2728,7 @@ where
       request_ids_spent: false,
       cancel_head: None,
       cancel_tail: None,
+      cancel_len: 0,
       prefer_peer_cancel: false,
       conn_error: None,
       pending_resets: PendingResets::new(),
@@ -3275,12 +3287,22 @@ where
   /// cancellations never occupy the bounded inline slots required by application
   /// `reset_stream`, carrier errors, or capacity backstops regardless of callback order:
   /// `id` parks in place inside its existing `streams` slot (`CancelPending`), stays
-  /// counted against `streams` until emitted (matching RFC 9000 §4.6 with no secondary
-  /// heap queue), and links its stable 1-based slot index onto the FIFO
-  /// `cancel_head`..`cancel_tail` list for O(1) direct removal in `poll_transmit`.
-  fn schedule_peer_reset_cancel(&mut self, id: StreamId, idx: usize) {
+  /// counted against `streams` until emitted with an explicit cap of
+  /// [`MAX_PENDING_PEER_CANCELS`] (failing closed with [`H3Error::ExcessiveLoad`] if
+  /// transport stream closures outpace transmit polling), and links its stable 1-based
+  /// slot index onto the FIFO `cancel_head`..`cancel_tail` list for O(1) direct removal
+  /// in `poll_transmit`.
+  fn schedule_peer_reset_cancel(&mut self, id: StreamId, idx: usize)
+  where
+    EventBuf: AsMut<[Option<Event>]>,
+  {
     if self.pending_resets.contains(id) {
       self.remove_stream_at(idx);
+      return;
+    }
+    if self.cancel_len >= MAX_PENDING_PEER_CANCELS {
+      self.remove_stream_at(idx);
+      self.fail(H3Error::ExcessiveLoad);
       return;
     }
     let Some(slot_tag) = idx.checked_add(1).and_then(core::num::NonZeroUsize::new) else {
@@ -3307,6 +3329,7 @@ where
       self.cancel_head = Some(slot_tag);
       self.cancel_tail = Some(slot_tag);
     }
+    self.cancel_len = self.cancel_len.saturating_add(1);
   }
 
   /// Whether at least one parked peer-reset cancellation awaits transmission (O(1)).
@@ -3324,6 +3347,7 @@ where
     if self.cancel_head.is_none() {
       self.cancel_tail = None;
     }
+    self.cancel_len = self.cancel_len.saturating_sub(1);
     if self.tunnel_id == Some(id) {
       self.tunnel_id = None;
     }

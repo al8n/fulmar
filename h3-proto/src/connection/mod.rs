@@ -795,10 +795,15 @@ enum RequestRegister {
   /// re-provide). The caller may enqueue HEADERS on `id`.
   Inserted,
   /// The stream is NOT tracked and the caller must NOT enqueue HEADERS on `id`,
-  /// for one of two reasons: the store was at capacity (the overflow stream was reset
-  /// with [`H3Error::RequestRejected`]), or `id` is a reset-but-not-yet-closed id
-  /// (still tombstoned, single-use per RFC 9114 §4.1 — no fresh entry, no new reset).
+  /// for one of three non-fatal reasons: the store was at capacity (the overflow stream
+  /// was aborted with `H3_REQUEST_REJECTED` / `H3_REQUEST_CANCELLED`), the stream was
+  /// rejected after our GOAWAY, or `id` is still tombstoned (single-use per RFC 9114
+  /// §4.1). The connection remains live.
   Rejected,
+  /// Recording the capacity abort or its tombstone overflowed a bounded fail-closed
+  /// table and failed the connection (`Event::ConnError(H3Error::ExcessiveLoad)`).
+  /// The connection is now terminal and no stream abort will be emitted.
+  Failed,
 }
 
 /// Whether an HTTP/3 request-stream error is connection-fatal even in [`General`]
@@ -893,7 +898,7 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
           H3Error::FrameUnexpected
         }
       }
-      AdvanceError::HeaderBufferFull | AdvanceError::ScratchTooSmall => H3Error::ExcessiveLoad,
+      AdvanceError::HeaderBufferFull | AdvanceError::LocalQpackLimit => H3Error::ExcessiveLoad,
     };
     self.fail_or_reset(h3);
     h3
@@ -2928,10 +2933,16 @@ where
       // a full ring. NOT connection-fatal; the driver also bounds concurrency via QUIC
       // `MAX_STREAMS`.
       self.enqueue_stream_reset(id, Self::capacity_overflow_error().code(), true);
+      if self.phase.is_failed() {
+        return RequestRegister::Failed;
+      }
       // The rejected id was never inserted, so it is absent from the store exactly like a
       // freed reset id: tombstone it so the peer's already-in-flight bytes on this id are
       // absorbed, not misparsed as a fresh inbound uni stream (see `reset_tombstones`).
       self.tombstone_reset(id);
+      if self.phase.is_failed() {
+        return RequestRegister::Failed;
+      }
       return RequestRegister::Rejected;
     }
     // On a `Tunnel` connection the first registered request id names the single CONNECT
@@ -3058,13 +3069,16 @@ where
     if self.pending_resets.contains(id) {
       return;
     }
-    if self.streams.remove(id).is_some() {
+    if let Some(entry) = self.streams.remove(id) {
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
-      // Tombstone the freed request id so late buffered bytes are absorbed, not
-      // re-classified as a fresh inbound uni stream (see `reset_tombstones`).
-      self.tombstone_reset(id);
+      // Tombstone the freed request id only when the peer's sending half has not already
+      // ended via FIN: once peer FIN arrived, no late bytes or future close callback can
+      // follow, so recording a tombstone would retain `id` permanently.
+      if !entry.peer_closed && !entry.peer_fin_pending {
+        self.tombstone_reset(id);
+      }
       self.enqueue_stream_reset(id, code, false);
     }
   }
@@ -3135,14 +3149,16 @@ where
       .into_iter()
       .flatten()
     {
-      if self.streams.remove(id).is_some() && self.tunnel_id == Some(id) {
+      let removed = self.streams.remove(id);
+      if removed.is_some() && self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
       self.tx.purge_stream(id);
       if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
         self.last_tx = LastTransmit::None;
       }
-      if !self.rejected_by_goaway(id) {
+      let peer_done = matches!(removed, Some(ref e) if e.peer_closed || e.peer_fin_pending);
+      if !peer_done && !self.rejected_by_goaway(id) {
         self.tombstone_reset(id);
       }
     }
@@ -4559,6 +4575,9 @@ where
       // request stream so a FIN on a critical stream below still fails; sits alongside
       // the `Failed` (above) and `peer_closed` guards.
       if abandoned {
+        if let Some(entry) = self.streams.get_mut(id) {
+          entry.peer_closed = true;
+        }
         if let Err(e) = fin {
           self.fail_or_reset_stream(id, e);
         }
@@ -4635,7 +4654,12 @@ where
         // (`FrameError`), scoped by `Mo::IS_TUNNEL`: connection-fatal on the tunnel (make
         // it terminal so a later send is rejected, signalled once), a stream-scoped reset
         // on a general connection (RFC 9114 §4.1.2 — free + `RESET_STREAM`, connection live).
-        Err(e) => self.fail_or_reset_stream(id, e),
+        Err(e) => {
+          if let Some(entry) = self.streams.get_mut(id) {
+            entry.peer_closed = true;
+          }
+          self.fail_or_reset_stream(id, e);
+        }
       }
       return;
     }
@@ -5232,10 +5256,11 @@ where
     // reset with `H3_REQUEST_CANCELLED` inside, which also PURGES the HEADERS just
     // enqueued on `id` so nothing for the rejected stream reaches the wire): the id is
     // NOT tracked, so return the cancellation rather than leaving stray HEADERS.
-    if self.provide_request_stream(id) == RequestRegister::Rejected {
-      return Err(Error::Protocol(H3Error::RequestCancelled));
+    match self.provide_request_stream(id) {
+      RequestRegister::Inserted => Ok(()),
+      RequestRegister::Rejected => Err(Error::Protocol(H3Error::RequestCancelled)),
+      RequestRegister::Failed => Err(Error::Closed),
     }
-    Ok(())
   }
 
   /// The preconditions for [`open_request`](Self::open_request): identical to

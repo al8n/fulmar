@@ -11715,3 +11715,265 @@ fn push_promise_on_request_stream_is_frame_unexpected_for_server_and_id_error_fo
   assert_eq!(c.poll_event(), Some(Event::ConnError(H3Error::IdError)));
   assert!(c.poll_transmit().is_none());
 }
+
+#[test]
+fn fin_triggered_and_post_fin_resets_leave_no_tombstones() {
+  // Peer FIN ends the peer's sending half permanently: neither a FIN-triggered
+  // `RequestIncomplete` reset nor an application `reset_stream` after clean peer FIN
+  // (observed or abandoned) may insert a tombstone that no later close can ever clear.
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = std::vec![0u8; 512];
+
+  // Case A: FIN on incomplete requests (`H3_REQUEST_INCOMPLETE`).
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..6u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    s.handle_stream_fin(id);
+    assert_eq!(
+      s.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id,
+        code: H3Error::RequestIncomplete.code()
+      })
+    );
+    assert!(s.poll_transmit().is_none());
+    assert_eq!(
+      s.reset_tombstone_count(),
+      0,
+      "FIN-triggered RequestIncomplete reset must not retain a tombstone (iter {i})"
+    );
+  }
+
+  // Case B: application `reset_stream` after a clean peer FIN (observed request).
+  let mut s = general_server_handshaking_with_peer_settings();
+  for i in 0..6u64 {
+    let id = StreamId::new(i * 4);
+    s.provide_stream(StreamRole::Request, id);
+    {
+      let mut frames = s.handle_stream(id, &get, &mut scratch).expect("iterator");
+      while frames.next().expect("frame").is_some() {}
+    }
+    s.handle_stream_fin(id);
+    s.reset_stream(id, H3Error::RequestCancelled.code());
+    assert_eq!(
+      s.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    assert!(s.poll_transmit().is_none());
+    assert_eq!(
+      s.reset_tombstone_count(),
+      0,
+      "application reset after clean peer FIN must not retain a tombstone (iter {i})"
+    );
+  }
+
+  // Case C: abandoned stream clean FIN followed by application `reset_stream`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  let id = StreamId::new(0);
+  s.provide_stream(StreamRole::Request, id);
+  {
+    let _frames = s.handle_stream(id, &get, &mut scratch).expect("iterator");
+  }
+  s.handle_stream_fin(id);
+  s.reset_stream(id, H3Error::RequestCancelled.code());
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(s.poll_transmit().is_none());
+  assert_eq!(s.reset_tombstone_count(), 0);
+}
+
+#[test]
+fn non_utf8_field_value_resets_only_stream_while_later_qpack_error_fails_connection() {
+  // RFC 9204 §4.1.2 / RFC 9110 §8.8.3 allow non-UTF-8 octets in field values (e.g. ETag).
+  // Under h3-proto's UTF-8 `&str` `Pair` representation, `QpackError::InvalidString` stays
+  // stream-scoped (`H3_EXCESSIVE_LOAD`) in `General` mode so sibling streams survive,
+  // while any later peer QPACK wire error in the same section still takes precedence and
+  // fails the connection (`QPACK_DECOMPRESSION_FAILED`).
+  let non_utf8_qpack: &[u8] = &[
+    0x00, 0x00, // prefix: RIC=0, Base=0
+    0xd9, // :status: 200
+    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // etag: <non-UTF-8>
+  ];
+  let non_utf8_frame = headers_frame_from_qpack(non_utf8_qpack);
+  let mut scratch = std::vec![0u8; 512];
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+
+  // Live `next()` path: stream-scoped reset on `s4`, sibling `s0` unaffected.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let mut frames = c
+      .handle_stream(s4, &non_utf8_frame, &mut scratch)
+      .expect("iterator");
+    assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+  }
+  assert!(
+    !c.is_failed(),
+    "non-UTF-8 field value must stay stream-scoped"
+  );
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(!c.stream_is_gone(s0));
+
+  // Dropped-iterator path: identical stream-scoped reset on `s4`.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  {
+    let _frames = c
+      .handle_stream(s4, &non_utf8_frame, &mut scratch)
+      .expect("iterator");
+  }
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::ExcessiveLoad.code()
+    })
+  );
+  assert!(!c.stream_is_gone(s0));
+
+  // Same non-UTF-8 line followed by out-of-range static index 99 (`0xff, 0x24`):
+  // peer QPACK wire error takes precedence on both `next()` and drop.
+  let mut non_utf8_then_bad_idx = non_utf8_qpack.to_vec();
+  non_utf8_then_bad_idx.extend_from_slice(&[0xff, 0x24]);
+  let bad_frame = headers_frame_from_qpack(&non_utf8_then_bad_idx);
+
+  for drop_only in [false, true] {
+    let mut c = general_client_after_peer_settings();
+    c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+    assert_eq!(drain_transmits(&mut c), 1);
+    {
+      let mut frames = c
+        .handle_stream(s0, &bad_frame, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(c.is_failed());
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(c.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn http_semantic_error_in_later_section_does_not_mask_trailing_qpack_error() {
+  // RFC 9204 §3.1: in non-first HEADERS sections (trailers or a response after interim
+  // 1xx), an earlier HTTP field error (`MessageError`) or local limit (`InvalidString`)
+  // must not mask a later peer QPACK decompression failure in the same field section.
+  let id = StreamId::new(0);
+  let mut scratch = std::vec![0u8; 2048];
+
+  // Case 1: trailers with uppercase field name (`X-Bad: 1`) then static index 99.
+  let bad_trailers = headers_frame_from_qpack(&[
+    0x00, 0x00, // prefix
+    0x25, b'X', b'-', b'B', b'a', b'd', 0x01, b'1', // HTTP MessageError
+    0xff, 0x24, // QPACK BadStaticIndex
+  ]);
+  for drop_only in [false, true] {
+    let (mut h, bytes) = general_client_with_trailing(id, &bad_trailers);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(id, &bytes, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert!(matches!(frames.next(), Ok(Some(Frame::Data(_)))));
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(h.client.is_failed());
+    assert_eq!(
+      h.client.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(h.client.poll_transmit().is_none());
+  }
+
+  // Case 2: final response after 100 interim with `:status: 200`, `X-Bad: 1`, then
+  // static index 99.
+  let bad_after_interim = interim_then_malformed_interim(&[
+    0x00, 0x00, // prefix
+    0xd9, // :status: 200
+    0x25, b'X', b'-', b'B', b'a', b'd', 0x01, b'1', // HTTP MessageError
+    0xff, 0x24, // QPACK BadStaticIndex
+  ]);
+  for drop_only in [false, true] {
+    let mut h = general_client_after_open(id);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(id, &bad_after_interim, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert!(matches!(
+          frames.next(),
+          Ok(Some(Frame::Response { interim: true, .. }))
+        ));
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(h.client.is_failed());
+    assert_eq!(
+      h.client.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(h.client.poll_transmit().is_none());
+  }
+
+  // Case 3: second leading section after 100 interim with non-UTF-8 `etag` BEFORE
+  // `:status: 200` and static index 99 (exercises `response_is_interim_connection`).
+  let non_utf8_then_bad_after_interim = interim_then_malformed_interim(&[
+    0x00, 0x00, // prefix
+    0x24, b'e', b't', b'a', b'g', 0x02, 0x80, 0xff, // InvalidString (local limit)
+    0xd9, // :status: 200
+    0xff, 0x24, // QPACK BadStaticIndex
+  ]);
+  for drop_only in [false, true] {
+    let mut h = general_client_after_open(id);
+    {
+      let mut frames = h
+        .client
+        .handle_stream(id, &non_utf8_then_bad_after_interim, &mut scratch)
+        .expect("iterator");
+      if !drop_only {
+        assert!(matches!(
+          frames.next(),
+          Ok(Some(Frame::Response { interim: true, .. }))
+        ));
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(h.client.is_failed());
+    assert_eq!(
+      h.client.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+    );
+    assert!(h.client.poll_transmit().is_none());
+  }
+}

@@ -1077,12 +1077,15 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
         .handle_stream(req, goaway, &mut scratch)
         .expect("iterator built");
     }
-    assert!(client.is_terminal());
     assert_eq!(
       client.poll_event(),
       Some(Event::ConnError(H3Error::FrameUnexpected))
     );
     assert!(client.poll_transmit().is_none());
+    assert_eq!(
+      client.open_request(StreamId::new(4), get),
+      Err(Error::Closed)
+    );
   }
 
   // Bare client with zero request slots: rejected CONNECT registration purges the
@@ -1235,12 +1238,15 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       while let Ok(Some(_)) = frames.next() {}
     }
     client.handle_stream_fin(req);
-    assert!(client.is_terminal());
     assert_eq!(
       client.poll_event(),
       Some(Event::ConnError(H3Error::FrameError))
     );
     assert!(client.poll_transmit().is_none());
+    assert_eq!(
+      client.open_request(StreamId::new(4), get),
+      Err(Error::Closed)
+    );
   }
 
   // Bare 2-slot General server: second stream gets an empty accumulator (`&mut []`);
@@ -1287,11 +1293,11 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       } else {
         server.handle_stream_reset(sid, 0x010c);
       }
-      assert!(
-        !server.is_terminal(),
+      assert_eq!(
+        server.poll_event(),
+        None,
         "repeated peer-close-before-reset-poll must not exhaust bare tombstones"
       );
-      assert_eq!(server.poll_event(), None);
       assert_eq!(
         server.poll_transmit().map(|t| t.kind()),
         Some(StreamKind::ResetStream {
@@ -1301,7 +1307,23 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       );
       assert!(server.poll_transmit().is_none());
     }
-    // Stream 0 (which owns the seeded accumulator) still decodes its request cleanly.
+    // Sequential FIN-triggered `RequestIncomplete` resets also leave no bare tombstones.
+    for i in 7..=12u64 {
+      let sid = StreamId::new(i * 4);
+      server.provide_stream(StreamRole::Request, sid);
+      server.handle_stream_fin(sid);
+      assert_eq!(server.poll_event(), None);
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: sid,
+          code: H3Error::RequestIncomplete.code()
+        })
+      );
+      assert!(server.poll_transmit().is_none());
+    }
+    // Stream 0 (which owns the seeded accumulator) still decodes its request cleanly,
+    // and resetting it AFTER clean peer FIN leaves no tombstone either.
     let mut saw_request = false;
     {
       let mut frames = server
@@ -1314,6 +1336,83 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       }
     }
     assert!(saw_request, "sibling stream 0 unaffected");
+    server.handle_stream_fin(s0);
+    server.reset_stream(s0, H3Error::RequestCancelled.code());
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s0,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    assert!(server.poll_transmit().is_none());
+  }
+
+  // Bare 0-slot General client: `open_request` returns `Error::Closed` (not
+  // `RequestCancelled`) once overflowing either `PendingResets` or bare
+  // `ResetTombstones` fails the connection with `ConnError(H3Error::ExcessiveLoad)`.
+  for drain_between in [false, true] {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 0] = [];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let get: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      (":authority", "example.com"),
+    ];
+    for i in 0..4u64 {
+      let id = StreamId::new(i * 4);
+      assert_eq!(
+        client.open_request(id, get),
+        Err(Error::Protocol(H3Error::RequestCancelled))
+      );
+      if drain_between {
+        assert_eq!(
+          client.poll_transmit().map(|t| t.kind()),
+          Some(StreamKind::ResetStream {
+            id,
+            code: H3Error::RequestCancelled.code()
+          })
+        );
+        assert_eq!(
+          client.poll_transmit().map(|t| t.kind()),
+          Some(StreamKind::StopSending {
+            id,
+            code: H3Error::RequestCancelled.code()
+          })
+        );
+        assert!(client.poll_transmit().is_none());
+      }
+    }
+    assert_eq!(
+      client.open_request(StreamId::new(16), get),
+      Err(Error::Closed)
+    );
+    assert_eq!(
+      client.poll_event(),
+      Some(Event::ConnError(H3Error::ExcessiveLoad))
+    );
+    assert!(client.poll_transmit().is_none());
   }
 }
 

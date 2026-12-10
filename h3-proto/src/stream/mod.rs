@@ -282,8 +282,9 @@ pub(crate) enum AdvanceError {
   PushPromise,
   /// A valid HEADERS section exceeded this stream's local accumulator capacity.
   HeaderBufferFull,
-  /// Decoding a valid HEADERS section exceeded the caller's Huffman scratch buffer.
-  ScratchTooSmall,
+  /// A valid HEADERS section exceeded a local QPACK decoder limit (caller Huffman
+  /// scratch capacity or local UTF-8 string representation; not a wire QPACK error).
+  LocalQpackLimit,
 }
 
 impl AdvanceError {
@@ -293,7 +294,7 @@ impl AdvanceError {
       Self::Protocol(e) => e,
       Self::PushPromise => H3Error::IdError,
       Self::HeaderBufferFull => H3Error::FrameError,
-      Self::ScratchTooSmall => H3Error::QpackDecompressionFailed,
+      Self::LocalQpackLimit => H3Error::QpackDecompressionFailed,
     }
   }
 }
@@ -731,12 +732,24 @@ where
               let fs = hdr_acc
                 .get(..acc_end)
                 .ok_or(AdvanceError::HeaderBufferFull)?;
-              let map_qpack = |e: crate::qpack::QpackError| match e {
-                crate::qpack::QpackError::Buffer(_) => AdvanceError::ScratchTooSmall,
-                other => AdvanceError::Protocol(other.to_h3()),
-              };
-              let mut probe = qpack::decode_field_section_into(fs, scratch).map_err(map_qpack)?;
-              while probe.next().map_err(map_qpack)?.is_some() {}
+              let mut probe = qpack::decode_field_section_into(fs, scratch)
+                .map_err(|e| AdvanceError::Protocol(e.to_h3()))?;
+              let mut local_err = false;
+              loop {
+                match probe.next() {
+                  Ok(Some(_)) => {}
+                  Ok(None) => break,
+                  Err(
+                    crate::qpack::QpackError::Buffer(_) | crate::qpack::QpackError::InvalidString,
+                  ) => {
+                    local_err = true;
+                  }
+                  Err(other) => return Err(AdvanceError::Protocol(other.to_h3())),
+                }
+              }
+              if local_err {
+                return Err(AdvanceError::LocalQpackLimit);
+              }
             }
             // Validation passed (or was deferred): only now commit the phase transition
             // and report the completed section's length + placement. The bytes stay in

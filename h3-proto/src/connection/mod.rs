@@ -3482,11 +3482,11 @@ where
     if self.phase.is_failed() {
       return;
     }
-    // Reconcile any deferred reset for `id` (and every other condemned stream) before
-    // touching `streams`: a carrier reset's slot bookkeeping runs here (entry removed,
-    // DATA purged) while its abort stays recorded in the channel, so the `remove` below
-    // sees `id` as already gone.
-    self.reconcile_pending_resets();
+    // Reconcile any deferred reset for `id` ONLY before touching `streams`: a carrier
+    // reset for `id` has its slot freed and DATA purged here while its original abort
+    // stays recorded in `pending_resets`, leaving unrelated streams' deferred resets
+    // pending so resetting a peer-closed stream cannot overflow bare tombstones.
+    self.reconcile_pending_reset_for(id);
     if self.phase.is_failed() {
       return;
     }
@@ -3584,21 +3584,43 @@ where
       .into_iter()
       .flatten()
     {
-      let removed = self.remove_stream(id);
-      if removed.is_some() && self.tunnel_id == Some(id) {
-        self.tunnel_id = None;
-      }
-      self.tx.purge_stream(id);
-      if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
-        self.last_tx = LastTransmit::None;
-      }
-      let peer_done = matches!(removed, Some(r) if !r.peer_open);
-      if peer_done {
-        self.pending_resets.clear_stop(id);
-      }
-      if !peer_done && !self.rejected_by_goaway(id) {
-        self.tombstone_reset(id);
-      }
+      self.finish_reconcile_reset(id);
+    }
+  }
+
+  /// Reconciles ONLY `id` if it has an unreconciled deferred reset in `pending_resets`,
+  /// leaving unrelated streams' deferred resets pending.
+  fn reconcile_pending_reset_for(&mut self, id: StreamId)
+  where
+    TxBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    if self.pending_resets.take_unreconciled_for(id) {
+      self.finish_reconcile_reset(id);
+    }
+  }
+
+  /// Completes slot removal, DATA purge, and tombstone/stop bookkeeping for an already
+  /// marked-reconciled deferred reset `id`.
+  fn finish_reconcile_reset(&mut self, id: StreamId)
+  where
+    TxBuf: AsMut<[u8]>,
+    EventBuf: AsMut<[Option<Event>]>,
+  {
+    let removed = self.remove_stream(id);
+    if removed.is_some() && self.tunnel_id == Some(id) {
+      self.tunnel_id = None;
+    }
+    self.tx.purge_stream(id);
+    if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+      self.last_tx = LastTransmit::None;
+    }
+    let peer_done = matches!(removed, Some(r) if !r.peer_open);
+    if peer_done {
+      self.pending_resets.clear_stop(id);
+    }
+    if !peer_done && !self.rejected_by_goaway(id) {
+      self.tombstone_reset(id);
     }
   }
 

@@ -1584,6 +1584,130 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     assert_eq!(server.poll_event(), None);
   }
 
+  // Bare General server with all 4 tombstones occupied and an unreconciled deferred
+  // reset for stream A: neither (1) an incomplete FIN before HEADERS on stream B,
+  // (2) a clean FIN on an abandoned idle request stream B, nor (3) an explicit
+  // `reset_stream` after clean peer FIN on observed stream B may reconcile stream A
+  // and fail the connection; releasing one tombstone then lets both resets drain with
+  // their original codes.
+  for mode in [0u8, 1, 2] {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 3] =
+      [StreamSlot::EMPTY, StreamSlot::EMPTY, StreamSlot::EMPTY];
+    let mut server = BorrowedConnection::<Server, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    server.start().expect("start failed");
+    while server.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = server.handle_stream(StreamId::new(2), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    for i in 0..4u64 {
+      let tid = StreamId::new(i * 4);
+      server.provide_stream(StreamRole::Request, tid);
+      server.reset_stream(tid, H3Error::RequestCancelled.code());
+      while server.poll_transmit().is_some() {}
+    }
+    let s_a = StreamId::new(16);
+    let s_b = StreamId::new(20);
+    let expected_b_code = match mode {
+      0 => {
+        // Incomplete FIN before HEADERS on `s_b`: hold `req_seed` on `s_live` so `s_a`
+        // gets the empty slice and hits deferred `ExcessiveLoad`.
+        server.provide_stream(StreamRole::Request, StreamId::new(100));
+        server.provide_stream(StreamRole::Request, s_a);
+        server.provide_stream(StreamRole::Request, s_b);
+        {
+          let mut frames = server
+            .handle_stream(s_a, &req_wire[..req_len], &mut scratch)
+            .expect("iterator");
+          assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+        }
+        server.handle_stream_fin(s_b);
+        H3Error::RequestIncomplete.code()
+      }
+      1 => {
+        // Clean FIN on abandoned idle server request `s_b` (`s_b` owns `req_seed`).
+        server.provide_stream(StreamRole::Request, s_b);
+        server.provide_stream(StreamRole::Request, s_a);
+        {
+          let _frames = server
+            .handle_stream(s_b, &req_wire[..req_len], &mut scratch)
+            .expect("abandoned iterator");
+        }
+        {
+          let mut frames = server
+            .handle_stream(s_a, &req_wire[..req_len], &mut scratch)
+            .expect("iterator");
+          assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+        }
+        server.handle_stream_fin(s_b);
+        H3Error::RequestRejected.code()
+      }
+      _ => {
+        // Explicit `reset_stream` after clean peer FIN on observed `s_b`.
+        server.provide_stream(StreamRole::Request, s_b);
+        server.provide_stream(StreamRole::Request, s_a);
+        {
+          let mut frames = server
+            .handle_stream(s_b, &req_wire[..req_len], &mut scratch)
+            .expect("observed iterator");
+          while let Ok(Some(_)) = frames.next() {}
+        }
+        server.handle_stream_fin(s_b);
+        {
+          let mut frames = server
+            .handle_stream(s_a, &req_wire[..req_len], &mut scratch)
+            .expect("iterator");
+          assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
+        }
+        server.reset_stream(s_b, H3Error::RequestCancelled.code());
+        H3Error::RequestCancelled.code()
+      }
+    };
+    assert_eq!(
+      server.poll_event(),
+      None,
+      "peer-closed reset must not reconcile unrelated deferred reset (mode={mode})"
+    );
+    server.handle_stream_stopped(StreamId::new(0));
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s_a,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::StopSending {
+        id: s_a,
+        code: H3Error::ExcessiveLoad.code()
+      })
+    );
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s_b,
+        code: expected_b_code
+      })
+    );
+    assert!(server.poll_transmit().is_none());
+    assert_eq!(server.poll_event(), None);
+  }
+
   // Bare 1-slot General client: dropping `Frames` on a valid bodyless 200 response
   // after `finish` + clean peer FIN retires the slot so the next `open_request` succeeds.
   {

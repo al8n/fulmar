@@ -1168,12 +1168,16 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   where
     EventBuf: AsMut<[Option<Event>]>,
   {
-    // A SERVER receiving a `General` request body keys on the LEADING section being
-    // complete (the request HEADERS); every other path (the CONNECT tunnel either role,
-    // and the client's response body) keys on `established`. The connection marker
-    // (`is_tunnel`) + role (`is_client`) pick the gate — not a per-entry guess.
-    let gate_open = if !self.is_client && !self.is_tunnel {
-      self.items.leading_complete()
+    // A `General` stream keys on its completed leading section (`final_response_seen`
+    // on a client, `leading_complete` on a server) so drop-drain can discard legal body
+    // DATA and still reach trailing HEADERS, while application readiness stays gated on
+    // observation in `Frames::next`. A `Tunnel` connection keys on `tunnel_established`.
+    let gate_open = if !self.is_tunnel {
+      if self.is_client {
+        *self.final_response_seen
+      } else {
+        self.items.leading_complete()
+      }
     } else {
       *self.tunnel_established
     };
@@ -1439,6 +1443,88 @@ enum CtrlCur {
   /// unknown frame. (CANCEL_PUSH and a client-side MAX_PUSH_ID are rejected, not
   /// skipped — see [`ControlState::begin_frame`].)
   Skip { remaining: u64 },
+}
+
+/// Incremental parser for the peer's QPACK decoder stream (RFC 9204 §4.4) on a
+/// static-table-only encoder.
+///
+/// With `QPACK_MAX_TABLE_CAPACITY = 0` we never reference the dynamic table, so
+/// `Section Acknowledgment` (`1xxxxxxx`, §4.4.1) and `Insert Count Increment`
+/// (`00xxxxxx`, §4.4.3) are always `QPACK_DECODER_STREAM_ERROR`. However, a peer
+/// that resets or abandons a request stream (for instance after receiving our
+/// GOAWAY rejection) may legitimately emit `Stream Cancellation` (`01xxxxxx` +
+/// 6-bit prefixed QUIC stream ID, RFC 9204 §2.2.2.2 / §4.4.2). This parser
+/// validates and consumes `Stream Cancellation` across arbitrary chunk boundaries
+/// while rejecting all other instructions and malformed/overflowing stream IDs.
+struct QpackDecoderState {
+  value: u64,
+  /// `u8::MAX` when between instructions; otherwise the bit shift (`0, 7, …, 63`)
+  /// for the next continuation byte of an in-flight `Stream Cancellation` stream ID.
+  shift: u8,
+}
+
+impl QpackDecoderState {
+  const IDLE: u8 = u8::MAX;
+
+  const fn new() -> Self {
+    Self {
+      value: 0,
+      shift: Self::IDLE,
+    }
+  }
+
+  fn feed(&mut self, bytes: &[u8]) -> Result<(), H3Error> {
+    for &b in bytes {
+      if self.shift == Self::IDLE {
+        // Only `Stream Cancellation` (`01xxxxxx`, RFC 9204 §4.4.2) is legal when
+        // dynamic-table capacity is 0; `1xxxxxxx` (Section Ack) and `00xxxxxx`
+        // (Insert Count Increment) are decoder-stream errors.
+        if b & 0xc0 != 0x40 {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        let prefix = b & 0x3f;
+        if prefix == 0x3f {
+          self.value = 63;
+          self.shift = 0;
+        }
+      } else {
+        let chunk = u64::from(b & 0x7f);
+        // Reject any continuation payload whose shifted value would exceed the 62-bit
+        // QUIC stream ID range (RFC 9000 §2.1) — including nonzero chunks at shift 63
+        // that `checked_shl` alone would shift off the top of `u64`.
+        let max_chunk = crate::varint::MAX
+          .checked_shr(u32::from(self.shift))
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        if chunk > max_chunk {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        let add = chunk
+          .checked_shl(u32::from(self.shift))
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        self.value = self
+          .value
+          .checked_add(add)
+          .ok_or(H3Error::QpackDecoderStreamError)?;
+        if self.value > crate::varint::MAX {
+          return Err(H3Error::QpackDecoderStreamError);
+        }
+        if b & 0x80 == 0 {
+          self.value = 0;
+          self.shift = Self::IDLE;
+        } else {
+          let next_shift = self
+            .shift
+            .checked_add(7)
+            .ok_or(H3Error::QpackDecoderStreamError)?;
+          if next_shift >= 64 {
+            return Err(H3Error::QpackDecoderStreamError);
+          }
+          self.shift = next_shift;
+        }
+      }
+    }
+    Ok(())
+  }
 }
 
 /// The peer control stream's continuous frame parser (RFC 9114 §6.2.1 / §7.2).
@@ -2160,6 +2246,10 @@ pub struct Connection<
   /// identifier kept; GREASE skipped; DATA / HEADERS / PUSH_PROMISE / reserved /
   /// duplicate SETTINGS rejected). See [`ControlState`].
   ctrl: ControlState<'ctrl, CtrlBuf>,
+  /// Incremental parser for the peer's QPACK decoder stream (RFC 9204 §4.4), accepting
+  /// valid `Stream Cancellation` instructions across chunk boundaries while rejecting
+  /// dynamic-table instructions.
+  qpack_dec: QpackDecoderState,
   /// Every inbound (peer-opened) uni stream we are tracking, by id → state.
   /// Bounded at [`UNI_CAP`]; a stream occupies a slot from its first byte
   /// (`Pending`, while its type varint is mid-parse) through classification: a
@@ -2454,6 +2544,7 @@ where
       req_seed: Some(request_headers),
       roles: [None; ROLE_COUNT],
       ctrl: ControlState::with_buffer(control_payload),
+      qpack_dec: QpackDecoderState::new(),
       uni: uni_slots,
       events: BoundedQueue::with_buffer(event_slots),
       tx: TxRing::with_buffer(tx_bytes),
@@ -3073,13 +3164,15 @@ where
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
-      // Tombstone the freed request id only when the peer's sending half has not already
-      // ended via FIN: once peer FIN arrived, no late bytes or future close callback can
-      // follow, so recording a tombstone would retain `id` permanently.
-      if !entry.peer_closed && !entry.peer_fin_pending {
+      // Tombstone the freed request id and request `STOP_SENDING` only when the peer's
+      // sending half has not already ended via FIN: once peer FIN arrived, no late bytes
+      // or future close callback can follow, so neither a tombstone nor `STOP_SENDING` is
+      // needed (RFC 9114 §4.1.1 / RFC 9000 §3.5).
+      let peer_open = !entry.peer_closed && !entry.peer_fin_pending;
+      if peer_open {
         self.tombstone_reset(id);
       }
-      self.enqueue_stream_reset(id, code, false);
+      self.enqueue_stream_reset(id, code, peer_open);
     }
   }
 
@@ -3540,10 +3633,13 @@ where
   /// Literal Name (`01xxxxxx`), or Duplicate (`000xxxxx`) — requires the dynamic
   /// table and is rejected.
   ///
-  /// The DECODER stream has no such exception: a static-only encoder never
-  /// references the dynamic table, so the peer's decoder stream is idle and even
-  /// Insert Count Increment(0) is itself illegal — any byte is an error.
-  fn handle_qpack(role: StreamRole, bytes: &[u8]) -> Result<(), H3Error> {
+  /// On the peer's DECODER stream (`QpackDecIn`), a peer that resets or abandons a
+  /// request stream (for instance after receiving our GOAWAY rejection) may still emit
+  /// `Stream Cancellation` (`01xxxxxx` + 6-bit prefixed stream ID, RFC 9204 §2.2.2.2 /
+  /// §4.4.2) even when dynamic-table capacity is 0. Valid `Stream Cancellation`
+  /// instructions are consumed incrementally; `Section Acknowledgment` (`1xxxxxxx`) and
+  /// `Insert Count Increment` (`00xxxxxx`) remain `QPACK_DECODER_STREAM_ERROR`.
+  fn handle_qpack(&mut self, role: StreamRole, bytes: &[u8]) -> Result<(), H3Error> {
     match role {
       StreamRole::QpackEncIn | StreamRole::QpackEncOut => {
         // Set Dynamic Table Capacity(0) == the single byte 0x20 is the only legal
@@ -3554,6 +3650,7 @@ where
           Err(H3Error::QpackEncoderStreamError)
         }
       }
+      StreamRole::QpackDecIn => self.qpack_dec.feed(bytes),
       _ => {
         if bytes.is_empty() {
           Ok(())
@@ -3957,7 +4054,7 @@ where
       StreamRole::QpackEncIn
       | StreamRole::QpackDecIn
       | StreamRole::QpackEncOut
-      | StreamRole::QpackDecOut => Self::handle_qpack(role, bytes),
+      | StreamRole::QpackDecOut => self.handle_qpack(role, bytes),
       // A registered request id is handled before role lookup; reaching here for
       // Request means the role table and request id diverged, which is a protocol
       // error from the caller's stream registration sequence.
@@ -4588,10 +4685,27 @@ where
             entry.peer_closed = true;
           }
           self.fail_or_reset_stream(id, e);
-        } else if let Some(entry) = self.streams.get_mut(id) {
-          entry.peer_closed = true;
-          if !Mo::IS_TUNNEL && entry.send == SendState::Closed {
+        } else {
+          let mut retire = false;
+          let mut abort_idle_server = false;
+          if let Some(entry) = self.streams.get_mut(id) {
+            entry.peer_closed = true;
+            if !Mo::IS_TUNNEL {
+              if entry.send == SendState::Closed {
+                retire = true;
+              } else if !Ro::IS_CLIENT && !entry.observed && entry.send == SendState::Idle {
+                abort_idle_server = true;
+              }
+            }
+          }
+          if retire {
             self.streams.remove(id);
+          } else if abort_idle_server {
+            // An unobserved, abandoned General server request in `Idle` can never be
+            // observed or answered (`send_response` returns `WouldBlock`, `finish`
+            // rejects `Idle`). Abort the response half and release the slot;
+            // `peer_closed` is already true so no tombstone or `STOP_SENDING` is added.
+            self.reset_stream(id, H3Error::RequestCancelled.code());
           }
         }
         return;

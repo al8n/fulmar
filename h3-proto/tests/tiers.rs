@@ -606,9 +606,17 @@ fn bare_tier_reset_purges_queued_same_stream_data() {
     first.0
   );
   assert!(first.1, "a RESET_STREAM carries no bytes");
+  assert_eq!(
+    conn.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id,
+      code: H3Error::RequestRejected.code()
+    }),
+    "reset_stream stops the peer's open sending half too (RFC 9114 §4.1.1)"
+  );
   assert!(
     conn.poll_transmit().is_none(),
-    "the purged same-stream DATA is gone (only the reset remained)"
+    "the purged same-stream DATA is gone (only the stream abort remained)"
   );
 }
 
@@ -995,9 +1003,16 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
         code: 0x010c
       })
     );
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::StopSending {
+        id: req_id,
+        code: 0x010c
+      })
+    );
     assert!(
       client.poll_transmit().is_none(),
-      "purged CONNECT HEADERS suffix must not follow RESET_STREAM on bare tier"
+      "purged CONNECT HEADERS suffix must not follow the stream abort on bare tier"
     );
   }
 
@@ -1453,6 +1468,13 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
           code: H3Error::RequestCancelled.code()
         })
       );
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::StopSending {
+          id: tid,
+          code: H3Error::RequestCancelled.code()
+        })
+      );
       assert!(server.poll_transmit().is_none());
     }
     // Case A: closing stream IS the unreconciled deferred-reset stream (stream 16).
@@ -1550,6 +1572,68 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     assert!(client.poll_transmit().is_none());
     // The 1-slot store retired `s0`, so opening `s4` succeeds cleanly.
     assert_eq!(client.open_request(StreamId::new(4), get), Ok(()));
+  }
+
+  // Bare 1-slot General server: abandoned unobserved request releases its slot on clean
+  // peer FIN (emitting only `ResetStream(RequestCancelled)`) AND valid split QPACK
+  // `Stream Cancellation` on the peer decoder stream survives GOAWAY shutdown.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 1] = [StreamSlot::EMPTY];
+    let mut server = BorrowedConnection::<Server, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    server.start().expect("start failed");
+    while server.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = server.handle_stream(StreamId::new(2), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let s0 = StreamId::new(0);
+    server.provide_stream(StreamRole::Request, s0);
+    {
+      let _frames = server
+        .handle_stream(s0, &req_wire[..req_len], &mut scratch)
+        .expect("iterator");
+    }
+    server.handle_stream_fin(s0);
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s0,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    assert!(server.poll_transmit().is_none());
+    // Slot is free: providing stream 4 inserts it rather than rejecting for capacity.
+    let s4 = StreamId::new(4);
+    server.provide_stream(StreamRole::Request, s4);
+    assert!(server.poll_transmit().is_none());
+    // Split QPACK Stream Cancellation (`0x03`, `0x7f` then `0x01`) stays healthy.
+    {
+      let mut frames = server
+        .handle_stream(StreamId::new(10), &[0x03, 0x7f], &mut scratch)
+        .expect("qpack dec stream");
+      assert!(frames.next().expect("no frames").is_none());
+    }
+    {
+      let mut frames = server
+        .handle_stream(StreamId::new(10), &[0x01], &mut scratch)
+        .expect("qpack dec continuation");
+      assert!(frames.next().expect("no frames").is_none());
+    }
+    assert_eq!(server.poll_event(), None);
   }
 }
 

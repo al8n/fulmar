@@ -2196,10 +2196,19 @@ fn reset_purges_queued_same_stream_data() {
     first.0
   );
   assert!(first.1, "a RESET_STREAM carries no bytes");
-  // No further transmits: the queued DATA was purged, not merely reordered behind the reset.
+  // Follow with STOP_SENDING while the peer's sending half is open (RFC 9114 §4.1.1),
+  // then no further transmits: the queued DATA was purged, not reordered behind the abort.
+  assert_eq!(
+    h.server.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id,
+      code: H3Error::RequestRejected.code()
+    }),
+    "explicit General reset also stops the peer's open sending half"
+  );
   assert!(
     h.server.poll_transmit().is_none(),
-    "the purged same-stream DATA is gone (only the reset remained)"
+    "the purged same-stream DATA is gone (only the stream abort remained)"
   );
 }
 
@@ -10314,6 +10323,8 @@ fn a_pending_goaway_goes_out_once_purged_slots_free_the_ring() {
   s.reset_stream(id, 0x010c);
   let first = s.poll_transmit().map(|t| t.kind());
   assert_eq!(first, Some(StreamKind::ResetStream { id, code: 0x010c }));
+  let stop = s.poll_transmit().map(|t| t.kind());
+  assert_eq!(stop, Some(StreamKind::StopSending { id, code: 0x010c }));
   let next = s.poll_transmit().map(|t| (t.kind(), t.bytes().to_vec()));
   assert_eq!(
     next,
@@ -11048,9 +11059,17 @@ fn cancelled_partially_written_connect_emits_no_headers_after_reset() {
     }),
     "cancellation emits RESET_STREAM"
   );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: req_id,
+      code: 0x010c
+    }),
+    "cancellation also emits STOP_SENDING while peer send half is open"
+  );
   assert!(
     c.poll_transmit().is_none(),
-    "purged CONNECT HEADERS suffix must not follow RESET_STREAM"
+    "purged CONNECT HEADERS suffix must not follow the stream abort"
   );
 
   // Sibling: when not cancelled, the partial write resumes on `Existing(id)` with the
@@ -12211,4 +12230,215 @@ fn client_decoder_limit_after_finish_emits_reset_and_stop_sending() {
   );
   assert!(c.poll_transmit().is_none());
   assert_eq!(c.reset_tombstone_count(), 0);
+}
+
+#[test]
+fn qpack_stream_cancellation_survives_goaway_and_rejects_invalid_decoder_instructions() {
+  // RFC 9204 §2.2.2.2 / §4.4.2: a peer that resets a request (e.g. after receiving our
+  // GOAWAY rejection) may legitimately send `Stream Cancellation` (`01xxxxxx` + 6-bit
+  // prefixed stream ID) on its QPACK decoder stream even with dynamic table capacity 0.
+  // Accepted lower-ID requests must complete normally while non-cancellation decoder
+  // instructions and invalid stream IDs remain `QPACK_DECODER_STREAM_ERROR`.
+  let (mut s, _control, accepted) = server_ready_for_response_data();
+  assert_eq!(s.goaway(), Ok(Some(4)));
+  assert_eq!(drain_transmits(&mut s), 1, "GOAWAY drained");
+  let rejected = StreamId::new(4);
+  s.provide_stream(StreamRole::Request, rejected);
+  assert_eq!(
+    drain_transmits(&mut s),
+    2,
+    "ResetStream + StopSending drained"
+  );
+
+  let dec_id = StreamId::new(10);
+  let mut sc = [0u8; 64];
+  // Classify QpackDecIn (`0x03`), single-byte Stream Cancellation(4) (`0x44`), and the
+  // leading byte of a multi-byte Stream Cancellation(64) (`0x7f`).
+  {
+    let mut frames = s
+      .handle_stream(dec_id, &[0x03, 0x44, 0x7f], &mut sc)
+      .expect("valid Stream Cancellation must not fail connection");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  // Finish split Stream Cancellation(64) (`0x01`), then max 62-bit stream ID (2^62 - 1).
+  let max_id_cancel: &[u8] = &[
+    0x01, 0x7f, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f,
+  ];
+  {
+    let mut frames = s
+      .handle_stream(dec_id, max_id_cancel, &mut sc)
+      .expect("split and max-62-bit Stream Cancellation must succeed");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  assert!(!s.is_failed());
+  assert_eq!(s.poll_event(), None);
+  // Accepted lower-ID stream 0 continues and finishes cleanly.
+  s.send_data_on(accepted, bytes::Bytes::from_static(b"ok"))
+    .expect("accepted stream still writable");
+  s.finish(accepted).expect("finish accepted stream");
+  assert_eq!(drain_transmits(&mut s), 2);
+
+  // Invalid decoder-stream instructions remain QPACK_DECODER_STREAM_ERROR.
+  let invalid_inputs: &[&[u8]] = &[
+    &[0x03, 0x80], // Section Acknowledgment
+    &[0x03, 0x00], // Insert Count Increment(0)
+    &[0x03, 0x01], // Insert Count Increment(1)
+    &[
+      0x03, 0x7f, 0xc1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f,
+    ], // stream ID == 2^62 (overflows 62-bit QUIC stream ID)
+    &[
+      0x03, 0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+    ], // nonzero chunk at shift 63 (overflows u64 / 62-bit stream ID)
+    &[
+      0x03, 0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ], // overlong continuation
+  ];
+  for &wire in invalid_inputs {
+    let mut c = Connection::<Client>::new();
+    assert_eq!(
+      c.handle_stream(StreamId::new(11), wire, &mut sc).err(),
+      Some(H3Error::QpackDecoderStreamError)
+    );
+    assert!(c.is_failed());
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::QpackDecoderStreamError))
+    );
+  }
+}
+
+#[test]
+fn dropped_general_final_response_skips_legal_data_and_catches_malformed_trailers() {
+  // On a General client, dropping `Frames` over `[200 OK][DATA][malformed QPACK trailers]`
+  // must recognize legal body DATA via `final_response_seen` (not misclassify it as
+  // `H3_MESSAGE_ERROR` and halt the drain) so the trailing QPACK error still fails the
+  // connection identically to live iteration.
+  let s0 = StreamId::new(0);
+  let mut wire = request_headers_frame(&RESPONSE[..]);
+  wire.extend_from_slice(&data_frame(b"body"));
+  wire.extend_from_slice(&headers_frame_from_qpack(&[0x00, 0x00, 0xff, 0x24]));
+  let mut scratch = std::vec![0u8; 512];
+
+  // Live iteration path.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let mut frames = c.handle_stream(s0, &wire, &mut scratch).expect("iterator");
+    assert!(matches!(
+      frames.next(),
+      Ok(Some(Frame::Response { interim: false, .. }))
+    ));
+    assert!(matches!(frames.next(), Ok(Some(Frame::Data(b"body")))));
+    assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+  }
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+
+  // Drop-drain path: must match live iteration exactly.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c.handle_stream(s0, &wire, &mut scratch).expect("iterator");
+  }
+  assert!(c.is_failed());
+  assert_eq!(
+    c.poll_event(),
+    Some(Event::ConnError(H3Error::QpackDecompressionFailed))
+  );
+
+  // Valid `[200 OK][DATA]` dropped stays healthy (no spurious `H3_MESSAGE_ERROR` reset).
+  let mut valid_wire = request_headers_frame(&RESPONSE[..]);
+  valid_wire.extend_from_slice(&data_frame(b"body"));
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  {
+    let _frames = c
+      .handle_stream(s0, &valid_wire, &mut scratch)
+      .expect("iterator");
+  }
+  assert!(!c.is_failed());
+  assert_eq!(c.poll_event(), None);
+  assert!(c.poll_transmit().is_none());
+}
+
+#[test]
+fn explicit_general_reset_emits_stop_sending_when_peer_open_and_suppresses_on_close() {
+  // RFC 9114 §4.1.1: cancelling a stream whose peer send half is still open emits
+  // `RESET_STREAM` followed by `STOP_SENDING`; a peer FIN arriving before `STOP_SENDING`
+  // is polled suppresses it and clears the tombstone.
+  let s0 = StreamId::new(0);
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.finish(s0).expect("finish s0");
+  assert_eq!(drain_transmits(&mut c), 2);
+  c.reset_stream(s0, H3Error::RequestCancelled.code());
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Sibling: peer FIN after `ResetStream` suppresses `StopSending` and clears tombstone.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.reset_stream(s0, H3Error::RequestCancelled.code());
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  c.handle_stream_fin(s0);
+  assert!(c.poll_transmit().is_none());
+  assert_eq!(c.reset_tombstone_count(), 0);
+}
+
+#[test]
+fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
+  // Dropping request HEADERS before observation leaves a General server stream in
+  // `Idle` with `observed = false` (permanently unanswerable). Clean peer FIN must
+  // abort the response half with `H3_REQUEST_CANCELLED` and release the slot, with no
+  // tombstone and no `STOP_SENDING`.
+  let mut s = general_server_handshaking_with_peer_settings();
+  let s0 = StreamId::new(0);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = std::vec![0u8; 512];
+  s.provide_stream(StreamRole::Request, s0);
+  {
+    let _frames = s.handle_stream(s0, &get, &mut scratch).expect("iterator");
+  }
+  s.handle_stream_fin(s0);
+  assert!(!s.is_failed());
+  assert_eq!(s.poll_event(), None);
+  assert!(
+    s.stream_is_gone(s0),
+    "unobserved abandoned General server request must release its slot on clean FIN"
+  );
+  assert_eq!(s.reset_tombstone_count(), 0);
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s0,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(s.poll_transmit().is_none());
 }

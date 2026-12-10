@@ -351,6 +351,11 @@ pub struct StreamEntry<'req, ReqBuf> {
   /// UNOBSERVED, so the stream is permanently inert to the driver (validated, but
   /// never surfaces tunnel data / grants readiness).
   abandoned: bool,
+  /// Whether this entry owns the connection's seeded HEADERS accumulator buffer
+  /// (`Connection::req_seed`) rather than `ReqBuf::fresh()`. When `true`, removing
+  /// the entry recycles its buffer back into `req_seed` so a borrowed-buffer
+  /// connection can reuse it for the next sequential request stream.
+  seeded: bool,
   /// The per-stream LOCAL send half-FSM: the single source of truth for what may be
   /// enqueued NEXT on this stream's send half. Every send guard validates against it
   /// and every successful send transitions it, so no public-call sequence can produce
@@ -370,7 +375,7 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
   /// The CONNECT-tunnel-vs-general identity is NOT stored per entry: it derives from
   /// the connection's [`Mode`] marker (`Mo::IS_TUNNEL`), the single source of truth for
   /// the error-scope and establish splits.
-  fn new(fsm: Stream<'req, ReqBuf>, send: SendState) -> Self {
+  fn new(fsm: Stream<'req, ReqBuf>, send: SendState, seeded: bool) -> Self {
     Self {
       fsm,
       observed: false,
@@ -379,9 +384,17 @@ impl<'req, ReqBuf> StreamEntry<'req, ReqBuf> {
       peer_closed: false,
       peer_fin_pending: false,
       abandoned: false,
+      seeded,
       send,
     }
   }
+}
+
+/// Summary returned by [`Connection::remove_stream`] after recycling any seeded
+/// HEADERS accumulator buffer back into `req_seed`.
+struct RemovedStream {
+  /// Whether the peer's sending half was still open (`!peer_closed && !peer_fin_pending`).
+  peer_open: bool,
 }
 
 /// The default per-tier [`StreamStore`] the [`Connection`] holds.
@@ -2994,7 +3007,10 @@ where
     // first HEADERS with `FrameError`. (A borrowed-buffer connection's `fresh` is an
     // empty slice, so it supports only the seeded tunnel stream — bare multi-stream
     // buffering is a later task.)
-    let buf = self.req_seed.take().unwrap_or_else(ReqBuf::fresh);
+    let (buf, seeded) = match self.req_seed.take() {
+      Some(buf) => (buf, true),
+      None => (ReqBuf::fresh(), false),
+    };
     // Seed the send half-FSM by role: a CLIENT registers a stream only when it has
     // already enqueued the request HEADERS (`open_request` / `open_with`), so it starts
     // in `RequestSent` (request body may follow); an inbound SERVER request stream has
@@ -3004,8 +3020,11 @@ where
     } else {
       SendState::Idle
     };
-    let entry = StreamEntry::new(Stream::with_buffer(buf), send);
-    if self.streams.insert(id, entry).is_err() {
+    let entry = StreamEntry::new(Stream::with_buffer(buf), send, seeded);
+    if let Err(returned) = self.streams.insert(id, entry) {
+      if returned.seeded {
+        self.req_seed = Some(returned.fsm.into_buffer());
+      }
       // If a tunnel client already queued / partly wrote an `OpenRequest` for this
       // stream, bind it to `id` BEFORE enqueueing the capacity reset so `purge_stream`
       // drops any remaining HEADERS suffix and `poll_transmit` never offers stale
@@ -3057,6 +3076,18 @@ where
       }
     }
     RequestRegister::Inserted
+  }
+
+  /// Removes `id` from `streams`, recycling the seeded HEADERS accumulator buffer back
+  /// into `req_seed` if this entry owned it so the next sequential request stream on a
+  /// borrowed-buffer connection can reuse it.
+  fn remove_stream(&mut self, id: StreamId) -> Option<RemovedStream> {
+    let entry = self.streams.remove(id)?;
+    let peer_open = !entry.peer_closed && !entry.peer_fin_pending;
+    if entry.seeded {
+      self.req_seed = Some(entry.fsm.into_buffer());
+    }
+    Some(RemovedStream { peer_open })
   }
 
   /// Error code for a local `StreamStore` capacity overflow: RFC 9114 §4.1.1 reserves
@@ -3160,19 +3191,18 @@ where
     if self.pending_resets.contains(id) {
       return;
     }
-    if let Some(entry) = self.streams.remove(id) {
+    if let Some(removed) = self.remove_stream(id) {
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
       // Tombstone the freed request id and request `STOP_SENDING` only when the peer's
-      // sending half has not already ended via FIN: once peer FIN arrived, no late bytes
-      // or future close callback can follow, so neither a tombstone nor `STOP_SENDING` is
-      // needed (RFC 9114 §4.1.1 / RFC 9000 §3.5).
-      let peer_open = !entry.peer_closed && !entry.peer_fin_pending;
-      if peer_open {
+      // sending half has not already ended via FIN or RESET: once peer close arrived, no
+      // late bytes or future close callback can follow, so neither a tombstone nor
+      // `STOP_SENDING` is needed (RFC 9114 §4.1.1 / RFC 9000 §3.5).
+      if removed.peer_open {
         self.tombstone_reset(id);
       }
-      self.enqueue_stream_reset(id, code, peer_open);
+      self.enqueue_stream_reset(id, code, removed.peer_open);
     }
   }
 
@@ -3273,7 +3303,7 @@ where
       .into_iter()
       .flatten()
     {
-      let removed = self.streams.remove(id);
+      let removed = self.remove_stream(id);
       if removed.is_some() && self.tunnel_id == Some(id) {
         self.tunnel_id = None;
       }
@@ -3282,8 +3312,7 @@ where
         self.last_tx = LastTransmit::None;
       }
       let is_closing = closing == Some(id);
-      let peer_done =
-        is_closing || matches!(removed, Some(ref e) if e.peer_closed || e.peer_fin_pending);
+      let peer_done = is_closing || matches!(removed, Some(r) if !r.peer_open);
       if peer_done {
         self.pending_resets.clear_stop(id);
       }
@@ -4303,6 +4332,7 @@ where
       })?;
     // The FIN is queued: close the local send half so nothing follows it on the wire.
     // Only reached on success, so a backpressure retry does not double-close.
+    let mut retire = false;
     if let Some(entry) = self.streams.get_mut(id) {
       entry.send = SendState::Closed;
       // Both halves are now done, so retire the entry — the mirror of the General
@@ -4316,9 +4346,10 @@ where
       // stream is retired exactly once whichever half closes last. A clean full close is
       // normal completion, NOT a reset, so the id is NOT tombstoned (tombstones absorb a
       // RESET's late bytes; a peer that FINed sends nothing more).
-      if entry.peer_closed {
-        self.streams.remove(id);
-      }
+      retire = entry.peer_closed;
+    }
+    if retire {
+      self.remove_stream(id);
     }
     Ok(())
   }
@@ -4540,31 +4571,24 @@ where
       self.pending_resets.clear_stop(id);
       return;
     }
-    if let Some(entry) = self.streams.get(id) {
-      let is_tunnel = Mo::IS_TUNNEL;
-      let abandoned = entry.abandoned;
-      if !is_tunnel {
-        // A GENERAL request stream the peer reset is stream-scoped: free its slot and
-        // leave the connection (and every other stream) live — NO `Event::Reset`, NO
-        // phase change. A `RESET_STREAM` carries no frame bytes (nothing to validate),
-        // and we do not echo a reset back (the peer already aborted its side). If it was
-        // the tunnel-slot pointer it is cleared. (The tunnel branch below keeps the
-        // connection-scoped teardown.)
-        //
-        // NO tombstone: a peer RESET_STREAM terminates the peer's SENDING side, so the
-        // peer will deliver no further bytes on this id — there is nothing late to
-        // absorb, and unlike a LOCAL reset (`reset_stream`) the peer reset is itself the
-        // close signal, with no guaranteed later FIN/reset to clear a tombstone. So
-        // tombstoning here would leak: repeated peer resets would grow the set unbounded
-        // on the heap tiers and fail the bare-tier set closed. Tombstones are reserved
-        // for LOCAL resets, where the peer may still have in-flight bytes that must not
-        // re-classify as a fresh inbound uni stream (see `reset_tombstones`).
-        self.streams.remove(id);
-        if self.tunnel_id == Some(id) {
-          self.tunnel_id = None;
-        }
-        return;
+    if !Mo::IS_TUNNEL && self.streams.get(id).is_some() {
+      // A GENERAL request stream the peer reset is stream-scoped: free its slot (and
+      // recycle any seeded HEADERS buffer) while leaving the connection and sibling
+      // streams live — NO `Event::Reset`, NO phase change, NO tombstone (a peer
+      // `RESET_STREAM` terminates the peer's sending side, so no late bytes or future
+      // close callback will follow).
+      self.remove_stream(id);
+      if self.tunnel_id == Some(id) {
+        self.tunnel_id = None;
       }
+      return;
+    }
+    if let Some(entry) = self.streams.get_mut(id) {
+      // The peer's `RESET_STREAM` ended its sending half (RFC 9000 §3.5): record it on
+      // the retained tunnel entry (abandoned or live) so a later explicit `reset_stream`
+      // emits only the local `RESET_STREAM` with no obsolete `STOP_SENDING` or tombstone.
+      entry.peer_closed = true;
+      let abandoned = entry.abandoned;
       // An abandoned tunnel request stream is inert and a `RESET_STREAM` carries no
       // frame bytes, so — unlike a FIN (which `handle_stream_fin` still validates for
       // mid-frame truncation) — there is nothing to validate here: no `Reset` event
@@ -4699,13 +4723,15 @@ where
             }
           }
           if retire {
-            self.streams.remove(id);
+            self.remove_stream(id);
           } else if abort_idle_server {
-            // An unobserved, abandoned General server request in `Idle` can never be
-            // observed or answered (`send_response` returns `WouldBlock`, `finish`
-            // rejects `Idle`). Abort the response half and release the slot;
-            // `peer_closed` is already true so no tombstone or `STOP_SENDING` is added.
-            self.reset_stream(id, H3Error::RequestCancelled.code());
+            // An unobserved, abandoned General server request in `Idle` was never
+            // delivered to the application (`send_response` returns `WouldBlock`,
+            // `finish` rejects `Idle`). Reject the response half with
+            // `H3_REQUEST_REJECTED` (safe retry per RFC 9114 §4.1.1) and release the
+            // slot; `peer_closed` is already true so no tombstone or `STOP_SENDING` is
+            // added.
+            self.reset_stream(id, H3Error::RequestRejected.code());
           }
         }
         return;
@@ -4767,12 +4793,16 @@ where
                 entry.peer_fin_pending = true;
               }
             }
-          } else if let Some(entry) = self.streams.get_mut(id) {
-            entry.peer_closed = true;
-            // Retire only once the LOCAL send half is also closed (full close); a
-            // half-closed stream may still send locally, so keep its entry until then.
-            if entry.send == SendState::Closed {
-              self.streams.remove(id);
+          } else {
+            let mut retire = false;
+            if let Some(entry) = self.streams.get_mut(id) {
+              entry.peer_closed = true;
+              // Retire only once the LOCAL send half is also closed (full close); a
+              // half-closed stream may still send locally, so keep its entry until then.
+              retire = entry.send == SendState::Closed;
+            }
+            if retire {
+              self.remove_stream(id);
             }
           }
         }

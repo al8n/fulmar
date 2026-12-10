@@ -328,6 +328,14 @@ impl<'buf, B> Stream<'buf, B> {
     }
   }
 
+  /// Recovers the persistent HEADERS accumulator storage when the stream entry is
+  /// removed, allowing borrowed-buffer connections to recycle their seeded buffer
+  /// across sequential request streams.
+  #[inline]
+  pub(crate) fn into_buffer(self) -> B {
+    self.hdr_acc
+  }
+
   /// Feed inbound stream bytes. Returns a lending iterator over the items they
   /// complete.
   ///

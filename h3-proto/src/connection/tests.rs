@@ -12414,9 +12414,9 @@ fn explicit_general_reset_emits_stop_sending_when_peer_open_and_suppresses_on_cl
 #[test]
 fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
   // Dropping request HEADERS before observation leaves a General server stream in
-  // `Idle` with `observed = false` (permanently unanswerable). Clean peer FIN must
-  // abort the response half with `H3_REQUEST_CANCELLED` and release the slot, with no
-  // tombstone and no `STOP_SENDING`.
+  // `Idle` with `observed = false` (never delivered to the application). Clean peer FIN
+  // must reject the response half with `H3_REQUEST_REJECTED` (safe retry per RFC 9114
+  // §4.1.1) and release the slot, with no tombstone and no `STOP_SENDING`.
   let mut s = general_server_handshaking_with_peer_settings();
   let s0 = StreamId::new(0);
   let get = request_headers_frame(&GET_REQUEST[..]);
@@ -12437,8 +12437,71 @@ fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
     s.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
       id: s0,
-      code: H3Error::RequestCancelled.code()
+      code: H3Error::RequestRejected.code()
     })
   );
   assert!(s.poll_transmit().is_none());
+}
+
+#[test]
+fn tunnel_reset_after_peer_reset_emits_only_reset_stream_and_no_tombstone() {
+  // After peer `RESET_STREAM` on a Tunnel stream (both live and abandoned), the peer's
+  // sending half is already closed (RFC 9000 §3.5). A later explicit `reset_stream`
+  // must emit only the local `RESET_STREAM` — no obsolete `STOP_SENDING` and no
+  // permanent tombstone.
+  let req_id = StreamId::new(0);
+  let get_connect = request_headers_frame(&CONNECT_REQUEST[..]);
+  let mut scratch = std::vec![0u8; 512];
+
+  // Case 1: live observed tunnel stream receives peer RESET_STREAM, then local reset.
+  let mut s = server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, req_id);
+  {
+    let mut frames = s
+      .handle_stream(req_id, &get_connect, &mut scratch)
+      .expect("iterator");
+    while frames.next().expect("frame").is_some() {}
+  }
+  s.handle_stream_reset(req_id, H3Error::RequestCancelled.code());
+  assert_eq!(
+    s.poll_event(),
+    Some(Event::Reset(H3Error::RequestCancelled.code()))
+  );
+  s.reset_stream(req_id, H3Error::RequestCancelled.code());
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: req_id,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(
+    s.poll_transmit().is_none(),
+    "no obsolete STOP_SENDING after peer RESET_STREAM on live tunnel"
+  );
+  assert_eq!(s.reset_tombstone_count(), 0);
+
+  // Case 2: abandoned unobserved tunnel stream receives peer RESET_STREAM, then local reset.
+  let mut s = server_handshaking_with_peer_settings();
+  s.provide_stream(StreamRole::Request, req_id);
+  {
+    let _frames = s
+      .handle_stream(req_id, &get_connect, &mut scratch)
+      .expect("iterator");
+  }
+  s.handle_stream_reset(req_id, H3Error::RequestCancelled.code());
+  assert_eq!(s.poll_event(), None);
+  s.reset_stream(req_id, H3Error::RequestCancelled.code());
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: req_id,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(
+    s.poll_transmit().is_none(),
+    "no obsolete STOP_SENDING after peer RESET_STREAM on abandoned tunnel"
+  );
+  assert_eq!(s.reset_tombstone_count(), 0);
 }

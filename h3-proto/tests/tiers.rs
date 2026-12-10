@@ -1456,6 +1456,12 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     if let Ok(mut frames) = server.handle_stream(StreamId::new(2), settings, &mut scratch) {
       while let Ok(Some(_)) = frames.next() {}
     }
+    // Hold one live stream owning the seeded HEADERS buffer so subsequent streams in
+    // the 2nd slot receive the empty borrowed slice and hit `H3_EXCESSIVE_LOAD` on
+    // nonempty HEADERS (deferred carrier reset), while verifying removing unseeded
+    // streams never clobbers `req_seed`.
+    let s_live = StreamId::new(100);
+    server.provide_stream(StreamRole::Request, s_live);
     // Occupy all 4 bare tombstone slots (without closing them yet).
     for i in 0..4u64 {
       let tid = StreamId::new(i * 4);
@@ -1570,13 +1576,31 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     client.handle_stream_fin(s0);
     assert_eq!(client.poll_event(), None);
     assert!(client.poll_transmit().is_none());
-    // The 1-slot store retired `s0`, so opening `s4` succeeds cleanly.
-    assert_eq!(client.open_request(StreamId::new(4), get), Ok(()));
+    // The 1-slot store retired `s0` AND recycled `req_seed`, so opening `s4` and
+    // decoding its response HEADERS succeeds cleanly on the bare tier.
+    let s4 = StreamId::new(4);
+    assert_eq!(client.open_request(s4, get), Ok(()));
+    let mut saw_resp = false;
+    {
+      let mut frames = client
+        .handle_stream(s4, resp_200, &mut scratch)
+        .expect("iterator");
+      while let Ok(Some(frame)) = frames.next() {
+        if matches!(frame, h3_proto::Frame::Response { interim: false, .. }) {
+          saw_resp = true;
+        }
+      }
+    }
+    assert!(
+      saw_resp,
+      "recycled req_seed decodes sequential bare response"
+    );
   }
 
-  // Bare 1-slot General server: abandoned unobserved request releases its slot on clean
-  // peer FIN (emitting only `ResetStream(RequestCancelled)`) AND valid split QPACK
-  // `Stream Cancellation` on the peer decoder stream survives GOAWAY shutdown.
+  // Bare 1-slot General server: abandoned unobserved request releases its slot and
+  // recycles `req_seed` on clean peer FIN (emitting only `ResetStream(RequestRejected)`),
+  // subsequent sequential requests decode cleanly (including after peer reset), AND
+  // valid split QPACK `Stream Cancellation` on the peer decoder stream survives GOAWAY.
   {
     let mut request_headers = [0u8; HDR_CAP];
     let mut control_payload = [0u8; CTRL_CAP];
@@ -1612,14 +1636,48 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       server.poll_transmit().map(|t| t.kind()),
       Some(StreamKind::ResetStream {
         id: s0,
-        code: H3Error::RequestCancelled.code()
+        code: H3Error::RequestRejected.code()
       })
     );
     assert!(server.poll_transmit().is_none());
-    // Slot is free: providing stream 4 inserts it rather than rejecting for capacity.
+    // Slot AND `req_seed` were recovered: stream 4 decodes a valid request cleanly.
     let s4 = StreamId::new(4);
     server.provide_stream(StreamRole::Request, s4);
     assert!(server.poll_transmit().is_none());
+    let mut saw_req4 = false;
+    {
+      let mut frames = server
+        .handle_stream(s4, &req_wire[..req_len], &mut scratch)
+        .expect("stream 4 iterator");
+      while let Ok(Some(frame)) = frames.next() {
+        if matches!(frame, h3_proto::Frame::Request(_)) {
+          saw_req4 = true;
+        }
+      }
+    }
+    assert!(
+      saw_req4,
+      "bare server must decode next request after abandoned retire"
+    );
+    // Peer reset also recycles `req_seed` for stream 8.
+    server.handle_stream_reset(s4, 0x010c);
+    let s8 = StreamId::new(8);
+    server.provide_stream(StreamRole::Request, s8);
+    let mut saw_req8 = false;
+    {
+      let mut frames = server
+        .handle_stream(s8, &req_wire[..req_len], &mut scratch)
+        .expect("stream 8 iterator");
+      while let Ok(Some(frame)) = frames.next() {
+        if matches!(frame, h3_proto::Frame::Request(_)) {
+          saw_req8 = true;
+        }
+      }
+    }
+    assert!(
+      saw_req8,
+      "bare server must decode next request after peer reset"
+    );
     // Split QPACK Stream Cancellation (`0x03`, `0x7f` then `0x01`) stays healthy.
     {
       let mut frames = server

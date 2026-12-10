@@ -1086,6 +1086,23 @@ impl<B> TxRing<'_, B> {
     self.front.is_some()
   }
 
+  /// Whether the in-flight head slot is an unbound [`StreamKind::OpenRequest`] that
+  /// has made zero write progress (`consumed == 0`), so shutdown withdrawal is still
+  /// possible until the driver either binds a stream (`provide_stream`), records
+  /// positive progress, or advances past it.
+  pub(crate) fn has_unstarted_front_open_request(&self) -> bool {
+    let Some(front) = self.front else {
+      return false;
+    };
+    if front.consumed > 0 {
+      return false;
+    }
+    self
+      .slots
+      .get(self.head)
+      .is_some_and(|slot| !slot.tombstone && slot.kind == StreamKind::OpenRequest)
+  }
+
   /// Withdraws an in-flight head [`StreamKind::OpenRequest`] that made zero
   /// progress (`consume(0)`) when no stream has been allocated yet. Returns `true`
   /// if the head slot was tombstoned and `front` cleared.
@@ -1213,18 +1230,20 @@ where
   /// via [`consume`](Self::consume)) is `id`'s data, it is tombstoned too and `front` is
   /// cleared — the already-written prefix is on the wire, but the reset abandons the
   /// stream, so the queue must yield no further `id` bytes.
-  pub(crate) fn purge_stream(&mut self, id: StreamId) {
+  pub(crate) fn purge_stream(&mut self, id: StreamId) -> bool {
     let capacity = self.capacity_via_mut();
     debug_assert!(capacity <= TX_N);
+    let mut purged_any = false;
     let mut purged_head = false;
     for offset in 0..self.len.min(capacity) {
       let index = wrap_add(self.head, offset, capacity);
       let Some(slot) = self.slots.get_mut(index) else {
         continue;
       };
-      if matches!(slot.kind, StreamKind::Existing(sid) if sid == id) {
+      if !slot.tombstone && matches!(slot.kind, StreamKind::Existing(sid) if sid == id) {
         slot.tombstone = true;
         clear_slot_body(slot);
+        purged_any = true;
         if offset == 0 {
           purged_head = true;
         }
@@ -1235,6 +1254,7 @@ where
     if purged_head {
       self.front = None;
     }
+    purged_any
   }
 
   /// Reserves the next free slot's writable buffer and metadata, calling `fill`

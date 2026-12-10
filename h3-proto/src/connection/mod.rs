@@ -286,6 +286,13 @@ enum SendState {
   /// [`finish`](Connection::finish) enqueued the terminating FIN (either role). The
   /// terminal state: every further local send is rejected (nothing follows the FIN).
   Closed,
+  /// CLIENT (`General` mode): the peer reset its response half while our upload half
+  /// was unfinished or had queued bytes, and `PendingResets` was momentarily full of
+  /// distinct required aborts. Queued same-stream bytes are already purged and
+  /// `peer_closed` is set; send/inbound APIs treat the stream as closed/inert until
+  /// [`poll_transmit`](Connection::poll_transmit) emits `RESET_STREAM(H3_REQUEST_CANCELLED)`
+  /// and retires the entry.
+  CancelPending,
 }
 
 impl SendState {
@@ -2337,6 +2344,11 @@ pub struct Connection<
   /// carry. [`goaway`](Self::goaway) then sends none: the client can open no further
   /// request, so none is needed (RFC 9114 §5.2).
   request_ids_spent: bool,
+  /// Client only (`General` mode): at least one stream entry is held in
+  /// [`SendState::CancelPending`] because a burst of peer resets overflowed
+  /// `pending_resets`; lets [`poll_transmit`](Self::poll_transmit) skip scanning
+  /// `streams` on the common path.
+  cancel_pending: bool,
   /// The terminal connection error, recorded by [`fail`](Self::fail) /
   /// [`Phase::fail_into`] when the `Failed` transition happens (the FIRST fatal
   /// error wins). This dedicated slot — NOT the bounded `events` queue — is what
@@ -2572,6 +2584,7 @@ where
       goaway_event_due: false,
       accept_bound: 0,
       request_ids_spent: false,
+      cancel_pending: false,
       conn_error: None,
       pending_resets: PendingResets::new(),
       reset_tombstones: ResetTombstones::new(),
@@ -2985,9 +2998,15 @@ where
       return RequestRegister::Rejected;
     }
     // Idempotent re-provide of an already-registered LIVE request id: the entry (and
-    // its in-flight recv FSM) is kept as-is.
-    if self.streams.get(id).is_some() {
-      return RequestRegister::Inserted;
+    // its in-flight recv FSM) is kept as-is. A `CancelPending` entry is already dead and
+    // awaiting its local `RESET_STREAM`, so refuse re-registration identically to
+    // `pending_resets.contains(id)`.
+    if let Some(entry) = self.streams.get(id) {
+      return if entry.send == SendState::CancelPending {
+        RequestRegister::Rejected
+      } else {
+        RequestRegister::Inserted
+      };
     }
     // A server that sent GOAWAY rejects each NEW request stream at or above the
     // identifier it sent. RFC 9114 §5.2: "Requests or pushes with the indicated
@@ -3090,6 +3109,31 @@ where
     Some(RemovedStream { peer_open })
   }
 
+  /// Pops one client-side [`SendState::CancelPending`] stream whose peer-reset abort
+  /// overflowed `pending_resets`, frees its store slot (recycling any seeded HEADERS
+  /// buffer), and clears `cancel_pending` once no further entries wait.
+  fn take_cancel_pending(&mut self) -> Option<StreamId> {
+    let mut found = None;
+    let mut has_more = false;
+    for (id, entry) in self.streams.iter_mut() {
+      if entry.send == SendState::CancelPending {
+        if found.is_none() {
+          found = Some(id);
+        } else {
+          has_more = true;
+          break;
+        }
+      }
+    }
+    self.cancel_pending = has_more;
+    let id = found?;
+    self.remove_stream(id);
+    if self.tunnel_id == Some(id) {
+      self.tunnel_id = None;
+    }
+    Some(id)
+  }
+
   /// Error code for a local `StreamStore` capacity overflow: RFC 9114 §4.1.1 reserves
   /// `H3_REQUEST_REJECTED` for servers rejecting an unprocessed request; a client
   /// cancelling its own overflow stream sends `H3_REQUEST_CANCELLED`.
@@ -3188,7 +3232,12 @@ where
     }
     // A reset for `id` already recorded already owns this stream's single abort — do not
     // record a duplicate with a different code (first code wins).
-    if self.pending_resets.contains(id) {
+    if self.pending_resets.contains(id)
+      || self
+        .streams
+        .get(id)
+        .is_some_and(|e| e.send == SendState::CancelPending)
+    {
       return;
     }
     if let Some(removed) = self.remove_stream(id) {
@@ -4020,6 +4069,13 @@ where
     // empty/inert iterator: the abandoned stream never surfaces tunnel data, yet the
     // peer can no longer smuggle a §4.4 violation past the gate. A clean (violation-
     // free) read leaves the connection non-terminal (abandonment itself is not a fault).
+    if self
+      .streams
+      .get(id)
+      .is_some_and(|e| e.send == SendState::CancelPending)
+    {
+      return Ok(Frames::empty());
+    }
     if self.streams.get(id).is_some_and(|e| e.abandoned) {
       self.drain_request_abandoned(id, bytes, scratch);
       return Ok(Frames::empty());
@@ -4452,6 +4508,9 @@ where
     let Some(entry) = self.streams.get(id) else {
       return Err(Error::Closed);
     };
+    if entry.send == SendState::CancelPending {
+      return Err(Error::Closed);
+    }
     let allowed = match op {
       // A FIN may terminate the send half from a body-open state or after the trailing
       // section; a body / trailers require the body-open window (and never re-open after
@@ -4572,11 +4631,38 @@ where
       return;
     }
     if !Mo::IS_TUNNEL && self.streams.get(id).is_some() {
-      // A GENERAL request stream the peer reset is stream-scoped: free its slot (and
-      // recycle any seeded HEADERS buffer) while leaving the connection and sibling
-      // streams live — NO `Event::Reset`, NO phase change, NO tombstone (a peer
-      // `RESET_STREAM` terminates the peer's sending side, so no late bytes or future
-      // close callback will follow).
+      // A GENERAL request stream the peer reset is stream-scoped: purge any queued
+      // same-stream bytes so discarded payload cannot linger or block sibling streams,
+      // and leave NO tombstone (peer `RESET_STREAM` already ended the peer's sending
+      // half). On a client (for example receiving `H3_REQUEST_REJECTED` during GOAWAY
+      // after a required abort displaced the server's `STOP_SENDING`), abort any
+      // unfinished or purged local upload half with `RESET_STREAM(H3_REQUEST_CANCELLED)`
+      // without `STOP_SENDING` so the upload never strands open while draining
+      // (RFC 9000 §3.5 / RFC 9114 §4.1.1). If `pending_resets` is momentarily full of
+      // distinct required aborts during a multi-stream burst, hold the entry in
+      // `CancelPending` instead of failing closed so `poll_transmit` drains its reset
+      // and frees the slot once the channel opens up.
+      let purged = self.tx.purge_stream(id);
+      if self.last_tx == LastTransmit::Ring && !self.tx.has_front() {
+        self.last_tx = LastTransmit::None;
+      }
+      let send = self.streams.get(id).map(|e| e.send);
+      if Ro::IS_CLIENT && (send != Some(SendState::Closed) || purged) {
+        if self
+          .pending_resets
+          .record_reconciled(id, H3Error::RequestCancelled.code(), false)
+        {
+          self.remove_stream(id);
+          if self.tunnel_id == Some(id) {
+            self.tunnel_id = None;
+          }
+        } else if let Some(entry) = self.streams.get_mut(id) {
+          entry.peer_closed = true;
+          entry.send = SendState::CancelPending;
+          self.cancel_pending = true;
+        }
+        return;
+      }
       self.remove_stream(id);
       if self.tunnel_id == Some(id) {
         self.tunnel_id = None;
@@ -4684,6 +4770,9 @@ where
       return;
     }
     if let Some(entry) = self.streams.get(id) {
+      if entry.send == SendState::CancelPending {
+        return;
+      }
       // Read the per-stream FIN outcome + markers into locals so the `entry` (and thus
       // `self.streams`) borrow ends before any `self.fail` / `self.events` mutation
       // below (those borrow disjoint connection fields, but `self.fail` reborrows all
@@ -4957,6 +5046,19 @@ where
     if let Some(kind) = self.pending_resets.pop_required() {
       self.last_tx = LastTransmit::Signal;
       return Some(Transmit::new(kind, &[], false));
+    }
+    if self.cancel_pending
+      && let Some(id) = self.take_cancel_pending()
+    {
+      self.last_tx = LastTransmit::Signal;
+      return Some(Transmit::new(
+        StreamKind::ResetStream {
+          id,
+          code: H3Error::RequestCancelled.code(),
+        },
+        &[],
+        false,
+      ));
     }
     let control = self.control_out_id();
     let goaway_ready =
@@ -5244,6 +5346,19 @@ where
       // SETTINGS (RFC 8441 / RFC 9114 ordering). In practice the peer's SETTINGS
       // cannot arrive before our own `start`, so this only fires on misuse.
       Phase::Created => Err(Error::Closed),
+      // During shutdown, an unbound zero-progress `OpenRequest` at the ring head is in
+      // its deferred-withdrawal window: it may still bind via `provide_stream` before
+      // the next `poll_transmit`, or be withdrawn by `poll_transmit`. Return
+      // `WouldBlock` rather than falsely claiming idempotent success while its fate is
+      // unsettled; once bound it returns `Ok(())`, once withdrawn `Err(GoingAway)`.
+      Phase::Handshaking | Phase::Open
+        if self.request_sent
+          && self.going_away()
+          && self.tunnel_id.is_none()
+          && self.tx.has_unstarted_front_open_request() =>
+      {
+        Err(Error::WouldBlock)
+      }
       // The request is sent exactly once; a repeat is a no-op (only reachable in a
       // non-terminal post-setup phase, so it never resends after a teardown).
       Phase::Handshaking | Phase::Open if self.request_sent => Ok(SendGuard::AlreadyDone),

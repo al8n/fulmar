@@ -1693,6 +1693,63 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     }
     assert_eq!(server.poll_event(), None);
   }
+
+  // Bare 2-slot General client: server `RESET_STREAM(H3_REQUEST_REJECTED)` on an
+  // unfinished upload purges queued upload DATA, emits `RESET_STREAM(RequestCancelled)`
+  // without blocking the sibling stream, and leaves zero tombstones.
+  {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 2] = [StreamSlot::EMPTY, StreamSlot::EMPTY];
+    let mut client = BorrowedConnection::<Client, General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    client.start().expect("start failed");
+    while client.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 512];
+    let settings: &[u8] = &[0x00, 0x04, 0x00];
+    if let Ok(mut frames) = client.handle_stream(StreamId::new(3), settings, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let get: &[(&str, &str)] = &[
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":path", "/"),
+      (":authority", "example.com"),
+    ];
+    let s0 = StreamId::new(0);
+    let s4 = StreamId::new(4);
+    client.open_request(s0, get).expect("open s0");
+    client.open_request(s4, get).expect("open s4");
+    while client.poll_transmit().is_some() {}
+    client
+      .send_data_on(s4, &b"rejected-body"[..])
+      .expect("queue s4 body");
+    client
+      .send_data_on(s0, &b"sibling-body"[..])
+      .expect("queue s0 body");
+    client.handle_stream_reset(s4, H3Error::RequestRejected.code());
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::ResetStream {
+        id: s4,
+        code: H3Error::RequestCancelled.code()
+      })
+    );
+    assert_eq!(
+      client.poll_transmit().map(|t| t.kind()),
+      Some(StreamKind::Existing(s0))
+    );
+    assert!(client.poll_transmit().is_none());
+  }
 }
 
 #[test]

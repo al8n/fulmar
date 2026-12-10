@@ -11822,7 +11822,9 @@ fn fin_triggered_and_post_fin_resets_leave_no_tombstones() {
     );
   }
 
-  // Case C: abandoned stream clean FIN followed by application `reset_stream`.
+  // Case C: abandoned unobserved server stream clean FIN already rejects with
+  // `H3_REQUEST_REJECTED` (first code wins); a follow-up `reset_stream` is a no-op and
+  // leaves zero tombstones.
   let mut s = general_server_handshaking_with_peer_settings();
   let id = StreamId::new(0);
   s.provide_stream(StreamRole::Request, id);
@@ -11835,7 +11837,7 @@ fn fin_triggered_and_post_fin_resets_leave_no_tombstones() {
     s.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
       id,
-      code: H3Error::RequestCancelled.code()
+      code: H3Error::RequestRejected.code()
     })
   );
   assert!(s.poll_transmit().is_none());
@@ -12504,4 +12506,232 @@ fn tunnel_reset_after_peer_reset_emits_only_reset_stream_and_no_tombstone() {
     "no obsolete STOP_SENDING after peer RESET_STREAM on abandoned tunnel"
   );
   assert_eq!(s.reset_tombstone_count(), 0);
+}
+
+#[test]
+fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
+  // When a General client's upload is still open (or has queued upload DATA/FIN) and the
+  // server resets the response stream with `H3_REQUEST_REJECTED` (e.g. during GOAWAY
+  // when a required abort displaced `STOP_SENDING`), the client must purge queued upload
+  // DATA and emit `RESET_STREAM(H3_REQUEST_CANCELLED)` without `STOP_SENDING` (zero
+  // tombstones) so the upload terminates cleanly without blocking sibling streams.
+  let s0 = StreamId::new(0);
+  let s4 = StreamId::new(4);
+
+  // Case 1: unfinished upload with queued DATA + sibling stream DATA queued behind it.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  c.send_data_on(s4, bytes::Bytes::from_static(b"rejected-upload"))
+    .expect("queue s4 upload");
+  c.send_data_on(s0, bytes::Bytes::from_static(b"sibling-upload"))
+    .expect("queue s0 upload");
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert!(!c.stream_is_gone(s0));
+  assert_eq!(c.reset_tombstone_count(), 0);
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(s0)),
+    "purged s4 upload DATA must not transmit or block sibling s0"
+  );
+  assert!(c.poll_transmit().is_none());
+
+  // Case 2: `finish(s4)` was already sent on the wire -> no spurious reset.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  c.finish(s4).expect("finish s4");
+  assert_eq!(drain_transmits(&mut c), 2);
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert_eq!(c.reset_tombstone_count(), 0);
+  assert!(
+    c.poll_transmit().is_none(),
+    "already-flushed FIN needs no extra RESET_STREAM"
+  );
+
+  // Case 3: `finish(s4)` was queued in `tx` but NOT yet polled -> purged and replaced by
+  // `RESET_STREAM(H3_REQUEST_CANCELLED)` so the upload still terminates cleanly.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s4, &GET_REQUEST[..]).expect("open s4");
+  assert_eq!(drain_transmits(&mut c), 1);
+  c.send_data_on(s4, bytes::Bytes::from_static(b"queued-body"))
+    .expect("queue body");
+  c.finish(s4).expect("queue fin");
+  c.handle_stream_reset(s4, H3Error::RequestRejected.code());
+  assert!(c.stream_is_gone(s4));
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id: s4,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(c.poll_transmit().is_none());
+  assert_eq!(c.reset_tombstone_count(), 0);
+
+  // Case 4: GOAWAY burst rejecting more than `RESET_CAP` concurrent uploads before
+  // `poll_transmit` must neither fail the connection nor strand the overflow uploads,
+  // while leaving accepted sibling `s0` below GOAWAY intact.
+  let mut c = general_client_after_peer_settings();
+  c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
+  assert_eq!(drain_transmits(&mut c), 1);
+  let rejected_ids = [
+    StreamId::new(4),
+    StreamId::new(8),
+    StreamId::new(12),
+    StreamId::new(16),
+    StreamId::new(20),
+    StreamId::new(24),
+  ];
+  for id in rejected_ids {
+    c.open_request(id, &GET_REQUEST[..]).expect("open");
+    assert_eq!(drain_transmits(&mut c), 1);
+  }
+  c.send_data_on(
+    rejected_ids[5],
+    bytes::Bytes::from_static(b"overflow-upload"),
+  )
+  .expect("queue overflow upload");
+  c.send_data_on(s0, bytes::Bytes::from_static(b"surviving-sibling"))
+    .expect("queue sibling upload");
+  assert_eq!(feed_control(&mut c, &goaway_frame(4)), Ok(()));
+  for id in rejected_ids {
+    c.handle_stream_reset(id, H3Error::RequestRejected.code());
+  }
+  assert!(
+    !c.is_failed(),
+    "burst of > RESET_CAP peer resets must not fail closed"
+  );
+  // Overflow stream (`CancelPending`) reads as closed/inert until polled.
+  let overflow = rejected_ids[5];
+  assert_eq!(
+    c.send_data_on(overflow, bytes::Bytes::from_static(b"late")),
+    Err(Error::Closed)
+  );
+  assert_eq!(c.finish(overflow), Err(Error::Closed));
+  c.reset_stream(overflow, H3Error::InternalError.code());
+  c.handle_stream_fin(overflow);
+  let mut scratch = [0u8; 64];
+  {
+    let mut frames = c
+      .handle_stream(overflow, &[0x00, 0x04, 0x00], &mut scratch)
+      .expect("absorbed");
+    assert!(frames.next().expect("empty").is_none());
+  }
+  let mut reset_out = Vec::new();
+  let mut sibling_seen = false;
+  while let Some(t) = c.poll_transmit() {
+    match t.kind() {
+      StreamKind::ResetStream { id, code } => {
+        assert_eq!(code, H3Error::RequestCancelled.code());
+        reset_out.push(id);
+      }
+      StreamKind::Existing(id) if id == s0 => sibling_seen = true,
+      other => panic!("unexpected transmit: {other:?}"),
+    }
+  }
+  reset_out.sort_by_key(|id| id.get());
+  assert_eq!(reset_out, rejected_ids);
+  assert!(sibling_seen, "surviving sibling s0 DATA must transmit");
+  for id in rejected_ids {
+    assert!(c.stream_is_gone(id), "stream {} retired", id.get());
+  }
+  assert!(!c.stream_is_gone(s0));
+  assert_eq!(c.reset_tombstone_count(), 0);
+  assert!(!c.is_failed());
+}
+
+#[test]
+fn open_with_returns_would_block_while_goaway_withdrawal_is_deferred() {
+  // While an unbound zero-progress `OpenRequest` sits in its deferred-withdrawal window
+  // during shutdown (after `poll_transmit` + GOAWAY, before the next `poll_transmit` or
+  // late `provide_stream`), a repeat `open_with` must return `WouldBlock` rather than
+  // falsely claiming `Ok(())`.
+  // Path A: `consume_transmit(0)` + next `poll_transmit` withdraws it -> `GoingAway`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(
+    c.open_with(&CONNECT_REQUEST[..]),
+    Err(Error::WouldBlock),
+    "deferred withdrawal window must not falsely return Ok(())"
+  );
+  assert!(c.poll_transmit().is_none(), "withdrawn on next poll");
+  assert_eq!(
+    c.open_with(&CONNECT_REQUEST[..]),
+    Err(Error::GoingAway),
+    "once withdrawn, open_with definitively returns GoingAway"
+  );
+
+  // Path B: driver binds the stream via `provide_stream` before `poll_transmit` ->
+  // `open_with` preserves idempotent `Ok(())` and HEADERS transmit on `Existing(id)`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  c.consume_transmit(0);
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::WouldBlock));
+  let req_id = StreamId::new(0);
+  c.provide_stream(StreamRole::Request, req_id);
+  assert_eq!(
+    c.open_with(&CONNECT_REQUEST[..]),
+    Ok(()),
+    "once bound, repeat open_with preserves idempotent success"
+  );
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(req_id))
+  );
+
+  // Path C: no `consume_transmit(0)` -> next `poll_transmit` implicitly acknowledges the
+  // `OpenRequest` (not withdrawn), so `open_with` returns idempotent `Ok(())`.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  assert_eq!(feed_control(&mut c, &goaway_frame(0)), Ok(()));
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::WouldBlock));
+  assert!(c.poll_transmit().is_none(), "implicitly acknowledged");
+  assert_eq!(
+    c.open_with(&CONNECT_REQUEST[..]),
+    Ok(()),
+    "implicitly acknowledged OpenRequest keeps idempotent Ok(())"
+  );
+
+  // Path D: local `goaway()` enters the same deferred-withdrawal window.
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::OpenRequest)
+  );
+  c.consume_transmit(0);
+  assert_eq!(c.goaway(), Ok(Some(0)));
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::WouldBlock));
+  assert_eq!(
+    c.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::Existing(StreamId::new(2))),
+    "GOAWAY transmits while OpenRequest is withdrawn"
+  );
+  assert_eq!(c.open_with(&CONNECT_REQUEST[..]), Err(Error::GoingAway));
 }

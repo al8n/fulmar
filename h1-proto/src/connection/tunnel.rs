@@ -11,7 +11,7 @@
 //!
 //! # What a tunnel connection is not
 //!
-//! It is not a [`General`](super::General) connection with a flag set. There is
+//! It is not a [`General`] connection with a flag set. There is
 //! no exchange counter (RFC 9112 §9.3.2 correlates messages this connection will
 //! never carry), no body decoder (a handshake message IS its head), no
 //! keep-alive gate (§9.3's persistence is about the next message, and there is
@@ -60,7 +60,7 @@
 //! second message can follow it. Where the body ends is therefore the caller's
 //! reading of the head it was just handed — item 6's `Content-Length`, item 4's
 //! chunked coding, or item 8's close — and a caller that wants it framed asks
-//! over a [`General`](super::General) connection.
+//! over a [`General`] connection.
 //!
 //! # Reject, never mangle — in this direction too
 //!
@@ -272,7 +272,7 @@ pub(super) const CONNECT_TARGET_NEEDS_A_PORT: &str =
 /// core will put on the wire.
 ///
 /// Caller-side, and that is why it is not
-/// [`SWITCH_AFTER_CLOSE`](super::inbound::SWITCH_AFTER_CLOSE): this refuses what
+/// [`SWITCH_AFTER_CLOSE`]: this refuses what
 /// the CALLER asked for rather than diagnosing what a peer did, and a driver
 /// reading a reason needs to know which of the two it has. ONE constant across
 /// the three send sites, because they are one rule — `open_request`'s offer
@@ -291,7 +291,7 @@ pub(super) const TAKEOVER_STATES_NO_CLOSE: &str = "a protocol takeover states no
 /// NOT [`NOT_A_HANDSHAKE`], whose message — "request is neither a protocol
 /// upgrade nor a CONNECT" — would be false here: this request IS a protocol
 /// upgrade, and the `close` beside it is why it is refused. NOT
-/// [`SWITCH_AFTER_CLOSE`](super::inbound::SWITCH_AFTER_CLOSE) either, whose
+/// [`SWITCH_AFTER_CLOSE`] either, whose
 /// message names a 101 that does not exist on this path. Same disposition as
 /// [`NOT_A_HANDSHAKE`] — [`H1Error::Framing`], which a driver answers 400 — for
 /// the reason that constant states: the message is well formed and what this
@@ -450,7 +450,7 @@ pub enum ClientTunnelOutcome<'a> {
   /// the octets (RFC 9112 §6.3 item 6), a `Transfer-Encoding: chunked` delimits
   /// them (item 4), and neither field means item 8's close-delimited body, which
   /// is however many octets arrive before the connection ends. A caller that
-  /// wants the body framed FOR it asks over a [`General`](super::General)
+  /// wants the body framed FOR it asks over a [`General`]
   /// connection instead.
   Refused {
     /// The refusing head.
@@ -526,7 +526,7 @@ impl core::fmt::Debug for ClientTunnelOutcome<'_> {
 /// head could not read a request-target at all.
 ///
 /// Both carry `expect_other` as well: RFC 9110 §10.1.1's 417 case, which a
-/// [`General`](super::General) server is handed as
+/// [`General`] server is handed as
 /// [`Item::ExpectOther`](crate::Item::ExpectOther). A tunnel has no item stream
 /// to hand it over in, so the fact travels with the classification of the
 /// request it belongs to.
@@ -758,8 +758,8 @@ pub(crate) enum TunnelPhase {
   /// | receive | `into_tunnel`/`take_over` (`_, General`) and `into_tunnel_with` (`Server, General`) | GUARDED BY A CALLER — `commit_head`'s `peer_close_effects` takes the lifecycle out of `Open`, and `take_over` refuses `TransitionRefused::NOT_OPEN` |
   /// | emit | [`accept`](Connection::accept)'s 101 branch (`Server, Tunnel`) | GUARDED — [`TAKEOVER_STATES_NO_CLOSE`] |
   /// | emit | `send_interim`/`send_response` (`Server, General`) | STRUCTURALLY EXCLUDED — a 101 is refused outright (`SWITCHING_NEEDS_TUNNEL`), so this mode cannot emit one |
-  /// | accept | `inbound::switch_or_fault` (`Client, General`) | GUARDED — [`SWITCH_AFTER_CLOSE`](super::inbound::SWITCH_AFTER_CLOSE) |
-  /// | accept | [`handle_response`](Connection::handle_response)'s 101 arm (`Client, Tunnel`) | GUARDED — [`SWITCH_AFTER_CLOSE`](super::inbound::SWITCH_AFTER_CLOSE) |
+  /// | accept | `inbound::switch_or_fault` (`Client, General`) | GUARDED — [`SWITCH_AFTER_CLOSE`] |
+  /// | accept | [`handle_response`](Connection::handle_response)'s 101 arm (`Client, Tunnel`) | GUARDED — [`SWITCH_AFTER_CLOSE`] |
   ///
   /// ### The temporal axis, and why it needs no mechanism
   ///
@@ -769,7 +769,7 @@ pub(crate) enum TunnelPhase {
   /// which is the shape it would otherwise take.
   ///
   /// What the driver should do with the transport is a LEVEL,
-  /// derived on the ask by [`Connection::transport`](super::Connection::transport)
+  /// derived on the ask by [`Connection::transport`]
   /// from state this connection already holds, with
   /// [`Transport::HandedOver`](super::Transport::HandedOver) absorbing and
   /// checked ahead of every other arm. So a switch site has nothing to cancel:

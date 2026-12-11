@@ -265,7 +265,7 @@ impl<'a> ViaMember<'a> {
 
   /// The member's comment, from its `(` to its `)` and with every escape in
   /// place, or `None` where none was written — so the slice IS the comment's
-  /// extent, read by [`comment_end`](crate::grammar::comment_end).
+  /// extent, read by [`comment_end`].
   ///
   /// RFC 9110 §7.6.3: "A sender MAY generate comments to identify the software
   /// of each recipient, analogous to the User-Agent and Server header fields.
@@ -329,7 +329,7 @@ pub enum ViaError {
 /// of them. Every part of a member but the comment is a `token` or digits,
 /// which hold no comma, so the comma §5.2 joins two lines with is §5.6.1's
 /// separator wherever a comment is not open — and inside a member, a comment
-/// is read to its close by [`comment_end`](crate::grammar::comment_end), so a
+/// is read to its close by [`comment_end`], so a
 /// comma in its text separates nothing. Empty elements are skipped, as
 /// §5.6.1.2 makes a recipient do, and an empty field is a list of none, which
 /// `#` admits.

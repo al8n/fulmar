@@ -74,7 +74,7 @@ const CONNECT_NEEDS_TUNNEL: &str = "CONNECT requires a Tunnel-mode connection";
 /// ONE constant for BOTH statements of the fact and BOTH readers, because it is
 /// one rule about one thing — this peer has committed to closing — and WHICH
 /// head said so is evidence rather than a second rule. The same argument
-/// [`SWITCH_WAS_NEVER_OFFERED`](super::tunnel::SWITCH_WAS_NEVER_OFFERED)
+/// [`SWITCH_WAS_NEVER_OFFERED`]
 /// records for its own two readers. The four sites are the two ways to state it
 /// crossed with the two modes:
 ///
@@ -96,7 +96,7 @@ const CONNECT_NEEDS_TUNNEL: &str = "CONNECT requires a Tunnel-mode connection";
 ///
 /// The four sites are this constant's, not the rule's. The rule is the
 /// one-takeover-no-close invariant, stated once at
-/// [`TunnelPhase::Switched`](super::tunnel::TunnelPhase::Switched) with every
+/// [`TunnelPhase::Switched`] with every
 /// site that arms, makes or accepts a switch and a verdict for each, the CONNECT
 /// corners included. Read that table before concluding this enumeration is the
 /// whole of the rule.

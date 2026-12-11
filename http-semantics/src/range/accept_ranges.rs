@@ -52,7 +52,7 @@ const NONE: &str = "none";
 /// For the reason [`RangesSpecifier`](super::RangesSpecifier) carries none: RFC
 /// 9110 §14.1 says "All range unit names are case-insensitive", and the units
 /// are kept as the sender spelled them. Compare a unit with
-/// [`eq_ignore_ascii`](crate::grammar::eq_ignore_ascii).
+/// [`eq_ignore_ascii`].
 #[derive(Clone, Copy)]
 pub struct AcceptRanges<L> {
   /// The field lines, kept so [`units`](Self::units) can walk them again

@@ -3292,7 +3292,7 @@ LEFTOVER-MARKER";
   /// let this through. There is no longer anything to guard: the answer lives in
   /// the handshake that validated it and the request never leaves the pending
   /// upgrade that carries it, which is what
-  /// [`PendingUpgrade`](super::PendingUpgrade)'s `compile_fail` proofs pin. What
+  /// [`PendingUpgrade`]'s `compile_fail` proofs pin. What
   /// stays runtime-checkable is the other end of it — B has no answer of its
   /// own until it validates one, and the one it validates is its own client's.
   #[test]

@@ -1167,7 +1167,7 @@ fn two_concurrent_request_streams_reset_is_isolated() {
 // not connection-fatal: `Frames::next` surfaces the `MessageError`, the connection is
 // NOT failed, a `RESET_STREAM` for that stream is enqueued, the stream's slot is freed,
 // and a concurrent general stream keeps working. This is the lazy-carrier
-// (`fail_or_reset` → `pending_reset` → `apply_pending_reset`) path, distinct from the
+// (`fail_or_reset` → `pending_resets` → `reconcile_pending_resets`) path, distinct from the
 // driver-requested `reset_stream` above. The client `open_request` stream is
 // unambiguously non-tunnel (vs `open_with`'s tunnel), so the scope is clear.
 #[test]
@@ -2018,17 +2018,18 @@ fn drop_malformed_first_headers_on_general_stream_fails_like_next() {
 //    send proceeds).
 
 /// Drives a `Mode::General` server to the point where request stream `id` has a malformed
-/// request CONDEMNED (a `pending_reset` recorded by the live `Frames::next`), WITHOUT yet
-/// running any `&mut self` entry that would materialize it. Returns the harness with the
-/// pending reset still latched, so a subsequent send guard is what must reject it.
+/// request CONDEMNED (its abort recorded in `pending_resets` by the live `Frames::next`),
+/// WITHOUT yet running any `&mut self` entry that would materialize it. Returns the
+/// harness with the pending reset still latched, so a subsequent send guard is what must
+/// reject it.
 fn general_server_with_condemned_request(id: StreamId) -> Harness<General> {
   let mut h = Harness::<General>::new();
   h.exchange_settings();
   h.server.provide_stream(StreamRole::Request, id);
   // A request HEADERS section that DECODES but is SEMANTICALLY malformed (no `:method`),
-  // so the server's `Frames::next` validates it, records a per-stream `pending_reset`, and
-  // returns the error — leaving the stream condemned but still present until the reset is
-  // materialized.
+  // so the server's `Frames::next` validates it, records the stream's abort in
+  // `pending_resets`, and returns the error — leaving the stream condemned but still
+  // present until the reset is materialized.
   let bad = request_headers_frame(&[("x", "y")][..]);
   let mut scratch = std::vec![0u8; 2048];
   {
@@ -2414,7 +2415,7 @@ fn many_reset_ids_first_reset_id_still_absorbed_under_churn() {
 // stream and never fail the connection: a peer `RESET_STREAM` terminates the peer's SENDING
 // side, and nothing about the stream outlives its freed entry.
 #[test]
-fn many_peer_resets_free_their_streams_and_never_fail() {
+fn many_peer_resets_park_their_streams_and_never_fail() {
   let mut h = Harness::<General>::new();
   // Open and establish many general streams, far more than the bounded reset channel
   // (`RESET_CAP`), then PEER-reset every one without any local reset.
@@ -2429,14 +2430,16 @@ fn many_peer_resets_free_their_streams_and_never_fail() {
     }
     ids.push(id);
   }
-  // The PEER resets every stream (the inbound `handle_stream_reset` path). Each is freed
-  // and the connection stays live.
+  // The PEER resets every stream (the inbound `handle_stream_reset` path). Each is gone
+  // to the driver but parked, holding its slot until our RESET_STREAM for it is sent;
+  // the parked cancellations have their own bound (256), outside the reset channel, so
+  // the connection stays live.
   for &id in &ids {
     h.server
       .handle_stream_reset(id, H3Error::RequestCancelled.code());
     assert!(
       h.server.stream_is_gone(id),
-      "each peer-reset stream is freed"
+      "each peer-reset stream is parked until its RESET_STREAM is sent"
     );
   }
   // The connection survived all `count` peer resets (no `ExcessiveLoad` fail-closed).

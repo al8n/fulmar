@@ -414,7 +414,8 @@ impl<'req, ReqBuf> StreamSlotFsm<'req, ReqBuf> {
 /// is a public opaque handle around private parser state).
 pub struct StreamEntry<'req, ReqBuf> {
   /// The inbound recv FSM for this stream (the read side of the request/response
-  /// exchange), or bare-tier `CancelPending` overflow state.
+  /// exchange), or `CancelPending`: a peer-reset stream parked until its local
+  /// `RESET_STREAM` is sent, on every storage tier.
   fsm: StreamSlotFsm<'req, ReqBuf>,
   /// The first HEADERS was OBSERVED (yielded to the driver via [`Frames::next`]),
   /// not merely decoded. Server: gates [`accept_with`](Connection::accept_with).
@@ -588,9 +589,9 @@ struct RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf> {
   drain_on_drop: fn(&mut RequestFrames<'a, 'req, 'event, ReqBuf, EventBuf>),
   items: crate::stream::Items<'a, 'req, ReqBuf>,
   /// The id of the request stream this carrier drives. Names the stream to free +
-  /// `RESET_STREAM` when a NON-tunnel stream error is recorded into `pending_reset`
-  /// (see [`fail_or_reset`](Self::fail_or_reset)); on the tunnel it is unused (a
-  /// tunnel error fails the connection instead).
+  /// `RESET_STREAM` when a NON-tunnel stream error is recorded into the
+  /// `pending_resets` channel (see [`fail_or_reset`](Self::fail_or_reset)); on the
+  /// tunnel it is unused (a tunnel error fails the connection instead).
   id: StreamId,
   /// A disjoint borrow of the connection's lifecycle phase (see the struct docs).
   phase: &'a mut Phase,
@@ -949,9 +950,12 @@ impl<ReqBuf, EventBuf> RequestFrames<'_, '_, '_, ReqBuf, EventBuf> {
   ///   (RFC 9114 §4.1.2 — a malformed message / validator violation / premature DATA
   ///   on one request stream). It resets ONLY that stream, leaving the connection and
   ///   every other stream live. The carrier holds per-entry borrows, not `streams` /
-  ///   `tx`, so it records `(id, code)` into `pending_reset` (the stream-scoped twin of
-  ///   `conn_error`); the next `&mut self` API entry materializes the real
-  ///   [`reset_stream`](Connection::reset_stream). The connection `phase` is UNCHANGED.
+  ///   `tx`, so it records the abort `(id, code)` into the `pending_resets` channel
+  ///   (the stream-scoped twin of `conn_error`); the next `&mut self` API entry
+  ///   reconciles it (frees the slot, purges the stream's queued DATA), and
+  ///   [`poll_transmit`](Connection::poll_transmit) sends the abort from the channel.
+  ///   The connection `phase` is UNCHANGED, unless the channel is full of required
+  ///   aborts: recording one more fails the connection with `H3_EXCESSIVE_LOAD`.
   ///
   /// The caller still returns the `Err(error)` so the driver learns the code; only
   /// the connection-level effect differs by scope. Operates on `&mut self` (no `items`
@@ -3007,9 +3011,13 @@ where
   /// and nothing is registered.
   /// Unlike the critical streams, a request stream is **not** write-once-singular: each
   /// new request `id` gets its own store entry (the multi-stream core). At store capacity
-  /// the insert is dropped and the overflow stream reset with
-  /// [`H3Error::RequestRejected`] (a `RESET_STREAM` transmit) — NOT connection-fatal: the
-  /// peer learns the request was rejected while the connection stays live. On a
+  /// the insert is dropped and the overflow stream is aborted in both directions,
+  /// `RESET_STREAM` then `STOP_SENDING` (RFC 9114 §4.1.1), with
+  /// [`H3Error::RequestRejected`] on a server or [`H3Error::RequestCancelled`] on a
+  /// client (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for servers). That is NOT
+  /// connection-fatal, unless the reset channel already holds four required aborts that
+  /// [`poll_transmit`](Self::poll_transmit) has not yet sent: recording this one then
+  /// fails the connection with [`H3Error::ExcessiveLoad`]. On a
   /// [`Tunnel`] connection the FIRST request id also records `tunnel_id`, the CONNECT
   /// tunnel-slot pointer the tunnel send paths use; a [`General`] connection records no
   /// tunnel pointer.
@@ -3435,7 +3443,10 @@ where
   /// [`StreamStore`] slot, and leaves the connection and every OTHER stream live. This
   /// is the stream-scoped counterpart to the connection-fatal `fail` transition: the
   /// connection `phase` is unchanged (it stays `Open` / `Handshaking` / `Closing`) and
-  /// no [`Event::ConnError`] is enqueued.
+  /// no [`Event::ConnError`] is enqueued — unless the reset channel is full. It holds
+  /// four required aborts that [`poll_transmit`](Self::poll_transmit) has not yet sent
+  /// (a best-effort GOAWAY rejection gives up its place to one), and recording a fifth
+  /// fails the connection with [`H3Error::ExcessiveLoad`] rather than drop the abort.
   ///
   /// Used for stream-scoped errors on a GENERAL (non-tunnel) request stream — a
   /// malformed message / validator violation / premature DATA (RFC 9114 §4.1.2) — and
@@ -3443,9 +3454,11 @@ where
   /// is connection-fatal instead (one tunnel = one connection), failing the whole
   /// connection rather than resetting here.
   ///
-  /// A no-op if `id` is not a tracked request stream or the connection is already
-  /// `Failed` (a reset is moot then, and a stale `RESET_STREAM` must not follow the
-  /// terminal `ConnError`). If `id` was the tunnel-slot pointer (`tunnel_id`) it is
+  /// A no-op if `id` is not a tracked request stream, if the peer reset it and it is
+  /// parked until our `RESET_STREAM(H3_REQUEST_CANCELLED)` is sent (see
+  /// [`handle_stream_reset`](Self::handle_stream_reset)), or if the connection is
+  /// already `Failed` (a reset is moot then, and a stale `RESET_STREAM` must not follow
+  /// the terminal `ConnError`). If `id` was the tunnel-slot pointer (`tunnel_id`) it is
   /// cleared.
   ///
   /// EXACTLY-ONCE (RFC 9114 §4.1.2 — at most one `RESET_STREAM` per stream): pending
@@ -4690,9 +4703,9 @@ where
   ///
   /// Materializes a deferred stream-scoped reset FIRST (`reconcile_pending_resets`), so a
   /// stream condemned by a `Frames` carrier (e.g. a malformed General-mode request that
-  /// recorded a `pending_reset`) is already removed from `streams` before the membership
-  /// check — its `id` then reads as unknown (`Error::Closed`), so a condemned stream can
-  /// never be sent on by any of these paths.
+  /// recorded its abort in `pending_resets`) is already removed from `streams` before the
+  /// membership check — its `id` then reads as unknown (`Error::Closed`), so a condemned
+  /// stream can never be sent on by any of these paths.
   ///
   /// The send-state gate is the [`SendState`] transition table for `op` (a local refusal
   /// — [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)`, the connection stays live):
@@ -4789,10 +4802,22 @@ where
   ///
   /// - **Request stream**, scoped by whether the connection is a CONNECT tunnel (the
   ///   `Mode` marker `Mo::IS_TUNNEL`):
-  ///   - a **general** connection's request stream is stream-scoped: free its store
-  ///     slot and leave the connection (and every OTHER stream) live — NO
-  ///     [`Event::Reset`], NO phase change. A `RESET_STREAM` carries no frame bytes,
-  ///     and we do not echo a reset back (the peer already aborted its side).
+  ///   - a **general** connection's request stream is stream-scoped: the connection
+  ///     and every OTHER stream stay live — NO [`Event::Reset`], NO phase change. A
+  ///     `RESET_STREAM` carries no frame bytes. For the stream itself:
+  ///     - on a server, a reset carrying `H3_NO_ERROR`, or a code treated as it
+  ///       (RFC 9114 §8.1), on a request it observed or has begun answering keeps an
+  ///       early response going (RFC 9114 §4.1): the stream stays, with its peer half
+  ///       marked closed, so the response can finish; it is freed at once if the
+  ///       response's FIN is already queued;
+  ///     - otherwise the peer aborted the stream: its queued transmits are purged.
+  ///       Unless our send half had already finished on the wire, the stream stays
+  ///       parked until [`poll_transmit`](Self::poll_transmit) sends
+  ///       `RESET_STREAM(H3_REQUEST_CANCELLED)` for it, without `STOP_SENDING`, and is
+  ///       freed then; meanwhile [`reset_stream`](Self::reset_stream) and a second
+  ///       peer reset are no-ops, and the send paths return [`Error::Closed`]. A
+  ///       finished send half frees the stream at once. At most 256 streams wait
+  ///       parked: one more fails the connection with [`H3Error::ExcessiveLoad`].
   ///   - the **CONNECT tunnel** is connection-scoped (one tunnel = one connection): a
   ///     reset of the established tunnel is a teardown. On the abandoned
   ///     (lazily-dropped, never-observed) tunnel stream it is a no-op (there is no
@@ -5364,6 +5389,13 @@ where
   ///   below it, opened before the client saw the GOAWAY, is still accepted. This reads
   ///   each [`StreamId`] as the QUIC stream ID (RFC 9000 §2.1).
   ///
+  ///   The rejection's abort is best effort: RFC 9114 §5.2 asks for it with a SHOULD,
+  ///   and the GOAWAY already tells the client that the request was not processed. So
+  ///   when four other aborts are waiting to be sent, the reset channel's capacity, the
+  ///   abort is dropped rather than fail the shutdown with `H3_EXCESSIVE_LOAD`, and a
+  ///   queued one gives up its place to a required abort. The stream is rejected either
+  ///   way: never registered, its late bytes and close absorbed.
+  ///
   ///   If a request was accepted on the last client-initiated bidirectional stream ID,
   ///   2^62-4 (or on an id past it), no larger one exists: any GOAWAY would claim that
   ///   request unprocessed and invite a retry of a request that may already have run.
@@ -5621,9 +5653,11 @@ where
   ///
   /// Transactional: it registers the stream entry AND enqueues its leading HEADERS
   /// together, or registers nothing. The transmit slot is preflighted before the entry
-  /// is inserted, so a momentarily full ring returns [`Error::WouldBlock`] having
-  /// touched no state (the retry starts fresh); an entry therefore never lingers without
-  /// its leading HEADERS queued, so a later [`send_data_on`](Connection::send_data_on) /
+  /// is inserted, so a momentarily full ring returns [`Error::WouldBlock`] with no entry
+  /// and no queued HEADERS for the proposed request, and the retry starts fresh. (The
+  /// call may still have reconciled an unrelated deferred reset first, freeing that
+  /// other stream's slot.) An entry therefore never lingers without its leading HEADERS
+  /// queued, so a later [`send_data_on`](Connection::send_data_on) /
   /// [`send_trailers`](Connection::send_trailers) / [`finish`](Connection::finish)
   /// cannot put a body on the wire ahead of the HEADERS.
   ///
@@ -5658,11 +5692,13 @@ where
   ///    [`poll_transmit`](Connection::poll_transmit) and retry. Nothing is registered,
   ///    so the retry is a clean re-open.
   /// 7. [`Error::FieldSectionTooLarge`] — the request's decoded field-section size
-  ///    exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2). A
-  ///    malformed request section is refused at the same point with
-  ///    [`Error::Protocol`]`(`[`H3Error::MessageError`]`)`. The HEADERS are encoded and
-  ///    validated BEFORE the stream is registered, so either failure leaves no entry and
-  ///    does not consume the construction-time recv-buffer seed.
+  ///    exceeds the peer's advertised `MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), or the
+  ///    encoded section does not fit a transmit slot, which applies even when the peer
+  ///    advertised no limit. At the same point a malformed request section is refused
+  ///    with [`Error::Protocol`]`(`[`H3Error::MessageError`]`)`, and an error from the
+  ///    `headers` supplier itself is returned unchanged. The HEADERS are encoded and
+  ///    validated BEFORE the stream is registered, so any of these failures leaves no
+  ///    entry and does not consume the construction-time recv-buffer seed.
   /// 8. [`Error::Protocol`]`(`[`H3Error::RequestCancelled`]`)` — the stream store is at
   ///    capacity, so the stream cannot be tracked. The overflow id is reset with
   ///    `H3_REQUEST_CANCELLED` (RFC 9114 §4.1.1 reserves `H3_REQUEST_REJECTED` for

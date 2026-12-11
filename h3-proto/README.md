@@ -266,9 +266,12 @@ role-aware policy (RFC 9114 §7.2):
   `Event::GoAway` and `peer_goaway()`, and a client opens no new request
   afterwards (`Error::GoingAway`); a CONNECT request it queued but never handed
   to the driver is withdrawn. `goaway()` sends our own: a server's carries the
-  stream ID just above every request it accepted, and later requests at or above
-  it get `RESET_STREAM` and `STOP_SENDING` with `H3_REQUEST_REJECTED` (none is
-  sent once a request used the last stream ID); a client's carries push ID 0.
+  stream ID just above every request it accepted (none is sent once a request used
+  the last stream ID), and later requests at or above it are never registered and
+  get `RESET_STREAM` and `STOP_SENDING` with `H3_REQUEST_REJECTED`. Those aborts
+  are best effort (RFC 9114 §5.2 asks for them with a SHOULD): one that finds four
+  other aborts waiting to be sent is dropped rather than fail the shutdown, and a
+  queued one gives up its place to a required abort. A client's carries push ID 0.
 - GREASE / unknown extension frames → skipped (RFC 9114 §9).
 
 The peer's SETTINGS payload is buffered into a no-alloc bound (`CTRL_CAP` = 1024

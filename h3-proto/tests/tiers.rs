@@ -699,14 +699,12 @@ fn bare_tier_goaway_both_ways() {
   assert_eq!(client.open_with(REQUEST_HEADERS), Err(Error::GoingAway));
 }
 
-/// Rejections after a GOAWAY take no tombstone, so the bare tier's fixed set — four
-/// slots — never fills, however many come. Each rejected stream's FIN arrives before
-/// its abort is polled, the order in which a per-stream tombstone would be cleared by
-/// the FIN, recreated by the next reconcile, and never cleared again: the fifth such
-/// rejection would then fail the connection with H3_EXCESSIVE_LOAD.
+/// Rejections after a GOAWAY keep no per-stream state, so on the bare tier no fixed table
+/// can fill however many come. Each rejected stream's FIN arrives before its abort is
+/// polled, six times over — more than `RESET_CAP` — and the connection never fails.
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
 #[test]
-fn bare_tier_goaway_rejections_take_no_tombstones() {
+fn bare_tier_goaway_rejections_never_fail_the_connection() {
   let mut request_headers = [0u8; HDR_CAP];
   let mut control_payload = [0u8; CTRL_CAP];
   let mut tx_bytes = [0u8; TX_BYTES_CAP];
@@ -735,7 +733,7 @@ fn bare_tier_goaway_rejections_take_no_tombstones() {
   }
   assert!(
     server.poll_event().is_none(),
-    "six rejections never fill the four tombstone slots: no ConnError"
+    "six rejections closed before their abort is polled: no ConnError"
   );
 }
 
@@ -1266,9 +1264,9 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
 
   // Bare 2-slot General server: second stream gets an empty accumulator (`&mut []`);
   // receiving valid HEADERS on it resets ONLY that stream (H3_EXCESSIVE_LOAD) while
-  // keeping the connection and the first stream alive. Repeating 6 times with peer
-  // FIN/RESET before polling the required reset must never exhaust the 4-slot bare
-  // `ResetTombstones` table.
+  // keeping the connection and the first stream alive. Repeating 6 times — more than
+  // `RESET_CAP` — with peer FIN/RESET before polling the required reset never fails the
+  // connection.
   {
     let mut request_headers = [0u8; HDR_CAP];
     let mut control_payload = [0u8; CTRL_CAP];
@@ -1311,7 +1309,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       assert_eq!(
         server.poll_event(),
         None,
-        "repeated peer-close-before-reset-poll must not exhaust bare tombstones"
+        "repeated peer-close-before-reset-poll must not fail the connection"
       );
       assert_eq!(
         server.poll_transmit().map(|t| t.kind()),
@@ -1322,7 +1320,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       );
       assert!(server.poll_transmit().is_none());
     }
-    // Sequential FIN-triggered `RequestIncomplete` resets also leave no bare tombstones.
+    // Sequential FIN-triggered `RequestIncomplete` resets never fail it either.
     for i in 7..=12u64 {
       let sid = StreamId::new(i * 4);
       server.provide_stream(StreamRole::Request, sid);
@@ -1338,7 +1336,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       assert!(server.poll_transmit().is_none());
     }
     // Stream 0 (which owns the seeded accumulator) still decodes its request cleanly,
-    // and resetting it AFTER clean peer FIN leaves no tombstone either.
+    // and resetting it AFTER clean peer FIN emits only its `RESET_STREAM`.
     let mut saw_request = false;
     {
       let mut frames = server
@@ -1364,9 +1362,12 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     assert!(server.poll_transmit().is_none());
   }
 
-  // Bare 0-slot General client: `open_request` returns `Error::Closed` (not
-  // `RequestCancelled`) once overflowing either `PendingResets` or bare
-  // `ResetTombstones` fails the connection with `ConnError(H3Error::ExcessiveLoad)`.
+  // Bare 0-slot General client: every `open_request` is a capacity rejection
+  // (`RequestCancelled`, both halves aborted). Drained between opens, the rejections never
+  // fail the connection, however many come: they keep no per-stream state. Left
+  // undrained, `RESET_CAP` required aborts fill the reset channel and the next one fails
+  // the connection with `ConnError(H3Error::ExcessiveLoad)` (`open_request` then returns
+  // `Error::Closed`): that bound frees only on the driver's own `poll_transmit`.
   for drain_between in [false, true] {
     let mut request_headers = [0u8; HDR_CAP];
     let mut control_payload = [0u8; CTRL_CAP];
@@ -1419,21 +1420,45 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
         assert!(client.poll_transmit().is_none());
       }
     }
-    assert_eq!(
-      client.open_request(StreamId::new(16), get),
-      Err(Error::Closed)
-    );
-    assert_eq!(
-      client.poll_event(),
-      Some(Event::ConnError(H3Error::ExcessiveLoad))
-    );
+    let fifth = StreamId::new(16);
+    if drain_between {
+      assert_eq!(
+        client.open_request(fifth, get),
+        Err(Error::Protocol(H3Error::RequestCancelled))
+      );
+      assert_eq!(
+        client.poll_event(),
+        None,
+        "drained capacity rejections never fail the connection"
+      );
+      assert_eq!(
+        client.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::ResetStream {
+          id: fifth,
+          code: H3Error::RequestCancelled.code()
+        })
+      );
+      assert_eq!(
+        client.poll_transmit().map(|t| t.kind()),
+        Some(StreamKind::StopSending {
+          id: fifth,
+          code: H3Error::RequestCancelled.code()
+        })
+      );
+    } else {
+      assert_eq!(client.open_request(fifth, get), Err(Error::Closed));
+      assert_eq!(
+        client.poll_event(),
+        Some(Event::ConnError(H3Error::ExcessiveLoad))
+      );
+    }
     assert!(client.poll_transmit().is_none());
   }
 
-  // Bare 2-slot General server with 4 occupied reset tombstones: peer FIN/RESET
-  // arriving before polling an unreconciled deferred reset must NEVER overflow the
-  // 4-slot bare tombstone table — neither when the closing stream IS the deferred-reset
-  // stream nor when it frees one of the 4 existing tombstones.
+  // Bare 2-slot General server with four reset-but-unclosed request ids: peer FIN/RESET
+  // arriving before an unreconciled deferred reset is polled never fails the connection
+  // — neither when the closing stream IS the deferred-reset stream nor when it is one of
+  // the four reset ids.
   {
     let mut request_headers = [0u8; HDR_CAP];
     let mut control_payload = [0u8; CTRL_CAP];
@@ -1462,7 +1487,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     // streams never clobbers `req_seed`.
     let s_live = StreamId::new(100);
     server.provide_stream(StreamRole::Request, s_live);
-    // Occupy all 4 bare tombstone slots (without closing them yet).
+    // Reset four request ids (without ever closing them).
     for i in 0..4u64 {
       let tid = StreamId::new(i * 4);
       server.provide_stream(StreamRole::Request, tid);
@@ -1503,8 +1528,8 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     );
     assert!(server.poll_transmit().is_none());
 
-    // Case B: closing stream IS one of the 4 existing tombstones (stream 0), freeing a
-    // slot before the unreconciled deferred reset (stream 20) inserts its tombstone.
+    // Case B: closing stream IS one of the four reset ids (stream 0), while stream 20's
+    // deferred reset is unreconciled.
     let s20 = StreamId::new(20);
     server.provide_stream(StreamRole::Request, s20);
     {
@@ -1531,12 +1556,10 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     );
     assert!(server.poll_transmit().is_none());
 
-    // Case C: all 4 bare tombstones (`4, 8, 12, 20`) are full again, `s24` is accepted
-    // and `late` (`104`) is rejected by GOAWAY, then `s24` hits an unreconciled deferred
-    // reset. Neither `handle_stream_stopped(late)`, a duplicate disposal on `0`, nor
-    // peer close callbacks on `late` may touch `s24` or fail the connection; once an
-    // occupied tombstone (`4`) is disposed, `s24` reconciles and drains with its original
-    // code alongside `late`'s `ResetStream`.
+    // Case C: `s24` is accepted and `late` (`104`) is rejected by GOAWAY, then `s24` hits
+    // an unreconciled deferred reset. The peer close callbacks on `late` reconcile `s24`
+    // on the way and fail nothing; `s24` drains with its original code ahead of `late`'s
+    // best-effort `ResetStream`, whose `StopSending` the peer close dropped.
     let s24 = StreamId::new(24);
     server.provide_stream(StreamRole::Request, s24);
     assert_eq!(server.goaway(), Ok(Some(104)));
@@ -1548,17 +1571,13 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
         .expect("iterator");
       assert_eq!(frames.next().err(), Some(H3Error::ExcessiveLoad));
     }
-    server.handle_stream_stopped(late);
-    server.handle_stream_stopped(StreamId::new(0));
     server.handle_stream_reset(late, 0x010c);
     server.handle_stream_fin(late);
     assert_eq!(
       server.poll_event(),
       None,
-      "unrelated GOAWAY or duplicate disposal must not overflow bare tombstones"
+      "peer close callbacks on a GOAWAY-rejected id must not fail the connection"
     );
-    server.handle_stream_stopped(StreamId::new(4));
-    assert_eq!(server.poll_event(), None);
     assert_eq!(
       server.poll_transmit().map(|t| t.kind()),
       Some(StreamKind::ResetStream {
@@ -1584,12 +1603,12 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     assert_eq!(server.poll_event(), None);
   }
 
-  // Bare General server with all 4 tombstones occupied and an unreconciled deferred
-  // reset for stream A: neither (1) an incomplete FIN before HEADERS on stream B,
-  // (2) a clean FIN on an abandoned idle request stream B, nor (3) an explicit
-  // `reset_stream` after clean peer FIN on observed stream B may reconcile stream A
-  // and fail the connection; releasing one tombstone then lets both resets drain with
-  // their original codes.
+  // Bare General server with four reset-but-unclosed request ids and an unreconciled
+  // deferred reset for stream A: (1) an incomplete FIN before HEADERS on stream B,
+  // (2) a clean FIN on an abandoned idle request stream B, and (3) an explicit
+  // `reset_stream` after clean peer FIN on observed stream B each reconcile stream A on
+  // the way without failing the connection, and both resets drain with their original
+  // codes.
   for mode in [0u8, 1, 2] {
     let mut request_headers = [0u8; HDR_CAP];
     let mut control_payload = [0u8; CTRL_CAP];
@@ -1679,10 +1698,8 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     assert_eq!(
       server.poll_event(),
       None,
-      "peer-closed reset must not reconcile unrelated deferred reset (mode={mode})"
+      "peer-closed reset must not fail the connection (mode={mode})"
     );
-    server.handle_stream_stopped(StreamId::new(0));
-    assert_eq!(server.poll_event(), None);
     assert_eq!(
       server.poll_transmit().map(|t| t.kind()),
       Some(StreamKind::ResetStream {
@@ -1881,7 +1898,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
 
   // Bare 2-slot General client: server `RESET_STREAM(H3_REQUEST_REJECTED)` on an
   // unfinished upload purges queued upload DATA, emits `RESET_STREAM(RequestCancelled)`
-  // without blocking the sibling stream, and leaves zero tombstones.
+  // without blocking the sibling stream.
   {
     let mut request_headers = [0u8; HDR_CAP];
     let mut control_payload = [0u8; CTRL_CAP];
@@ -2150,10 +2167,9 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     assert_eq!(client.poll_event(), None);
   }
 
-  // Bare 1-slot General server (with fixed `RESET_CAP = 4` tombstones): 8 sequential
-  // explicit `reset_stream` cancellations, 8 deferred carrier-error resets, and 8
-  // capacity cancellations each absorb pre-disposal late control-lookalike bytes and
-  // reclaim their tombstone on `handle_stream_stopped(id)` without hitting
+  // Bare 1-slot General server: 8 sequential explicit `reset_stream` cancellations, 8
+  // deferred carrier-error resets, and 8 capacity cancellations — each more than
+  // `RESET_CAP` — absorb late control-lookalike bytes on every spent id without hitting
   // `H3_EXCESSIVE_LOAD`, leaving a live sibling request intact.
   {
     let mut request_headers = [0u8; HDR_CAP];
@@ -2201,9 +2217,8 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       if let Ok(mut frames) = server.handle_stream(sid, settings, &mut scratch) {
         assert!(frames.next().expect("late bytes absorbed").is_none());
       } else {
-        panic!("tombstone must absorb late control-lookalike bytes before stop");
+        panic!("a reset id must absorb late control-lookalike bytes");
       }
-      server.handle_stream_stopped(sid);
       assert_eq!(server.poll_event(), None);
     }
     // Phase 2: 8 sequential deferred carrier-error resets (> RESET_CAP = 4).
@@ -2233,13 +2248,12 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       if let Ok(mut frames) = server.handle_stream(sid, settings, &mut scratch) {
         assert!(frames.next().expect("late bytes absorbed").is_none());
       } else {
-        panic!("deferred reset tombstone must absorb late bytes before stop");
+        panic!("a deferred-reset id must absorb late control-lookalike bytes");
       }
-      server.handle_stream_stopped(sid);
       assert_eq!(server.poll_event(), None);
     }
     // Phase 3: occupy the single bare slot with `live`, then run 8 sequential capacity
-    // cancellations (> RESET_CAP = 4) reclaimed via `handle_stream_stopped`.
+    // cancellations (> RESET_CAP = 4).
     let live = StreamId::new(64);
     server.provide_stream(StreamRole::Request, live);
     for i in 17..25u64 {
@@ -2263,9 +2277,8 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
       if let Ok(mut frames) = server.handle_stream(overflow, settings, &mut scratch) {
         assert!(frames.next().expect("late bytes absorbed").is_none());
       } else {
-        panic!("capacity tombstone must absorb late bytes before stop");
+        panic!("a capacity-rejected id must absorb late control-lookalike bytes");
       }
-      server.handle_stream_stopped(overflow);
       assert_eq!(server.poll_event(), None);
     }
     // Live slot `live` still decodes its request cleanly.
@@ -2282,7 +2295,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     }
     assert!(
       saw_live,
-      "live bare stream must survive sequential stopped cancellations"
+      "live bare stream must survive sequential cancellations"
     );
     assert_eq!(server.poll_event(), None);
   }
@@ -2296,8 +2309,7 @@ fn bare_tier_default_connection_type_is_small() {
   // connection stays under 1 KiB. `--all-features --all-targets` also compiles
   // this test on the heap tiers, where the ring additionally holds one optional
   // `DataBuf` handle per slot (for vectored zero-copy DATA), widening it; allow
-  // that larger ceiling there. Both ceilings include the bounded reset-id
-  // tombstone set (`RESET_CAP` ids — see `ResetTombstones`).
+  // that larger ceiling there.
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   let max_connection_size = 1024;
   #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
@@ -2352,4 +2364,585 @@ fn bare_tier_qpack_decode_into() {
   assert_eq!(pair.name(), ":method");
   assert_eq!(pair.value(), "GET");
   assert!(lines.next().expect("next Ok").is_none());
+}
+
+// ── #105: an id with no request entry is routed by its QUIC type, on every tier ─────
+//
+// These run on the bare tier and on the heap tiers alike: only the request store's
+// storage differs (caller-provided slots on the bare tier, a growing store elsewhere), and
+// only the bare tier can reject a request for capacity.
+
+// Declares `$conn`, a fresh `General` `BorrowedConnection` in role `$role` over stack
+// buffers that live in the caller's scope. On the bare tier the caller provides the
+// request store too, three slots; the heap tiers' store grows on its own.
+macro_rules! general_connection {
+  ($conn:ident, $role:ty) => {
+    let mut request_headers = [0u8; HDR_CAP];
+    let mut control_payload = [0u8; CTRL_CAP];
+    let mut tx_bytes = [0u8; TX_BYTES_CAP];
+    let mut event_slots = [None; EVENT_QUEUE_CAP];
+    let mut uni_slots = [UniSlot::EMPTY; UNI_TRACKING_CAP];
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+    let mut stream_slots: [StreamSlot<'_, &mut [u8]>; 3] =
+      [StreamSlot::EMPTY, StreamSlot::EMPTY, StreamSlot::EMPTY];
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+    let mut $conn = BorrowedConnection::<$role, h3_proto::General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+      &mut stream_slots[..],
+    );
+    #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+    let mut $conn = BorrowedConnection::<$role, h3_proto::General>::with_buffers(
+      &mut request_headers[..],
+      &mut control_payload[..],
+      &mut tx_bytes[..],
+      &mut event_slots[..],
+      &mut uni_slots[..],
+    );
+  };
+}
+
+/// The peer's control stream: its type byte, then an empty SETTINGS frame. Delivered
+/// before any late bytes, so a late DATA frame misrouted as a new uni stream would be a
+/// second control stream — H3_STREAM_CREATION_ERROR — rather than quietly become the first.
+const PEER_CONTROL: &[u8] = &[0x00, 0x04, 0x00];
+
+/// A late DATA frame. Its type byte, `0x00`, is the control stream type.
+const LATE_DATA: &[u8] = &[0x00, 0x04, b'l', b'a', b't', b'e'];
+
+/// A request HEADERS frame carrying only `:status 200` (static index 25): a malformed
+/// request, so the `Frames` carrier resets its stream — with H3_MESSAGE_ERROR, or with
+/// H3_EXCESSIVE_LOAD on a stream with no HEADERS buffer of its own.
+const MALFORMED_REQUEST: &[u8] = &[0x01, 0x03, 0x00, 0x00, 0xd9];
+
+/// A valid GET request HEADERS frame, as a `General` client encodes it.
+fn valid_request_wire() -> ([u8; 256], usize) {
+  let mut wire = [0u8; 256];
+  general_connection!(client, h3_proto::Client);
+  client.start().expect("start");
+  while client.poll_transmit().is_some() {}
+  let mut scratch = [0u8; 256];
+  if let Ok(mut frames) = client.handle_stream(StreamId::new(3), PEER_CONTROL, &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  let get: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":path", "/"),
+    (":authority", "example.com"),
+  ];
+  client
+    .open_request(StreamId::new(0), get)
+    .expect("open_request");
+  let t = client.poll_transmit().expect("request HEADERS");
+  let n = t.bytes().len();
+  wire[..n].copy_from_slice(t.bytes());
+  (wire, n)
+}
+
+#[test]
+fn reset_ids_absorb_late_bytes_past_any_fixed_table() {
+  // T1, #105 round 21's sequence past any fixed table: a server resets 64 request streams
+  // one after another and never gets a close callback for any of them. Then, while a
+  // further carrier-deferred reset `A` is pending, late bytes arrive on every reset id.
+  // No connection error; each id's RESET_STREAM goes out exactly once, with its original
+  // code; and A's reset drains with its own. 64 is more than any fixed per-id table could
+  // hold, and none exists: an id with no request entry is routed by its type.
+  general_connection!(server, h3_proto::Server);
+  server.start().expect("start");
+  while server.poll_transmit().is_some() {}
+  let mut scratch = [0u8; 256];
+  if let Ok(mut frames) = server.handle_stream(StreamId::new(2), PEER_CONTROL, &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  const RESETS: u64 = 64;
+  for n in 1..=RESETS {
+    let id = StreamId::new(4 * n);
+    let code = if n % 2 == 0 {
+      h3_proto::H3Error::RequestCancelled.code()
+    } else {
+      h3_proto::H3Error::RequestRejected.code()
+    };
+    server.provide_stream(StreamRole::Request, id);
+    server.reset_stream(id, code);
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(h3_proto::StreamKind::ResetStream { id, code })
+    );
+    assert_eq!(
+      server.poll_transmit().map(|t| t.kind()),
+      Some(h3_proto::StreamKind::StopSending { id, code })
+    );
+    assert!(server.poll_transmit().is_none());
+  }
+  let a = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, a);
+  let a_code = {
+    let mut frames = server
+      .handle_stream(a, MALFORMED_REQUEST, &mut scratch)
+      .expect("iterator");
+    match frames.next() {
+      Err(e) => e.code(),
+      Ok(_) => panic!("a malformed request is a stream error"),
+    }
+  };
+  for n in 1..=RESETS {
+    let mut frames = server
+      .handle_stream(StreamId::new(4 * n), LATE_DATA, &mut scratch)
+      .expect("late bytes on a reset id are absorbed");
+    assert!(
+      matches!(frames.next(), Ok(None)),
+      "no frame on reset id {}",
+      4 * n
+    );
+  }
+  assert_eq!(server.poll_event(), None, "no connection error");
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(h3_proto::StreamKind::ResetStream {
+      id: a,
+      code: a_code
+    })
+  );
+  assert_eq!(
+    server.poll_transmit().map(|t| t.kind()),
+    Some(h3_proto::StreamKind::StopSending {
+      id: a,
+      code: a_code
+    })
+  );
+  assert!(
+    server.poll_transmit().is_none(),
+    "no reset id is reset twice"
+  );
+  assert_eq!(server.poll_event(), None);
+}
+
+#[test]
+fn peer_fin_with_three_unrelated_aborts_pending_resets_its_stream() {
+  // T2, #105 round 20's sequence: three unrelated required aborts are pending and
+  // undrained — two explicit resets and a carrier-deferred reset `A` — when stream `B`
+  // ends with an incomplete FIN, or with a clean FIN after being abandoned while idle.
+  // No connection error, and B gets the reset it is owed: all four drain once each, in
+  // the order recorded, B's without STOP_SENDING (its peer half ended with the FIN).
+  let (wire, wire_len) = valid_request_wire();
+  for abandoned_idle in [false, true] {
+    general_connection!(server, h3_proto::Server);
+    server.start().expect("start");
+    while server.poll_transmit().is_some() {}
+    let mut scratch = [0u8; 256];
+    if let Ok(mut frames) = server.handle_stream(StreamId::new(2), PEER_CONTROL, &mut scratch) {
+      while let Ok(Some(_)) = frames.next() {}
+    }
+    let cancelled = h3_proto::H3Error::RequestCancelled.code();
+    let explicit = [StreamId::new(4), StreamId::new(8)];
+    for id in explicit {
+      server.provide_stream(StreamRole::Request, id);
+      server.reset_stream(id, cancelled);
+    }
+    let a = StreamId::new(12);
+    server.provide_stream(StreamRole::Request, a);
+    let a_code = {
+      let mut frames = server
+        .handle_stream(a, MALFORMED_REQUEST, &mut scratch)
+        .expect("iterator");
+      match frames.next() {
+        Err(e) => e.code(),
+        Ok(_) => panic!("a malformed request is a stream error"),
+      }
+    };
+    let b = StreamId::new(16);
+    server.provide_stream(StreamRole::Request, b);
+    let b_code = if abandoned_idle {
+      {
+        // Decoded on the drop path and never observed: B is abandoned while idle.
+        let _frames = server
+          .handle_stream(b, &wire[..wire_len], &mut scratch)
+          .expect("iterator");
+      }
+      server.handle_stream_fin(b);
+      h3_proto::H3Error::RequestRejected.code()
+    } else {
+      // A FIN before any HEADERS: an incomplete request.
+      server.handle_stream_fin(b);
+      h3_proto::H3Error::RequestIncomplete.code()
+    };
+    assert_eq!(
+      server.poll_event(),
+      None,
+      "no connection error (abandoned_idle={abandoned_idle})"
+    );
+    let expected = [
+      h3_proto::StreamKind::ResetStream {
+        id: explicit[0],
+        code: cancelled,
+      },
+      h3_proto::StreamKind::StopSending {
+        id: explicit[0],
+        code: cancelled,
+      },
+      h3_proto::StreamKind::ResetStream {
+        id: explicit[1],
+        code: cancelled,
+      },
+      h3_proto::StreamKind::StopSending {
+        id: explicit[1],
+        code: cancelled,
+      },
+      h3_proto::StreamKind::ResetStream {
+        id: a,
+        code: a_code,
+      },
+      h3_proto::StreamKind::StopSending {
+        id: a,
+        code: a_code,
+      },
+      h3_proto::StreamKind::ResetStream {
+        id: b,
+        code: b_code,
+      },
+    ];
+    for want in expected {
+      assert_eq!(
+        server.poll_transmit().map(|t| t.kind()),
+        Some(want),
+        "abandoned_idle={abandoned_idle}"
+      );
+    }
+    assert!(server.poll_transmit().is_none());
+    assert_eq!(server.poll_event(), None);
+  }
+}
+
+/// How T3 ends one of its two request streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kill {
+  /// The driver's `reset_stream`.
+  Explicit,
+  /// A malformed request, reset by the `Frames` carrier and reconciled later.
+  Carrier,
+  /// A request at or above our GOAWAY identifier: a best-effort rejection.
+  Goaway,
+  /// A request arriving at a full store. Bare tier only: the heap store grows instead.
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  Capacity,
+}
+
+/// How T3's peer ends its sending half of a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Close {
+  Fin,
+  Reset,
+}
+
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+const T3_KILLS: [Kill; 4] = [Kill::Explicit, Kill::Carrier, Kill::Goaway, Kill::Capacity];
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+const T3_KILLS: [Kill; 3] = [Kill::Explicit, Kill::Carrier, Kill::Goaway];
+
+/// T3's size: every pair of kills and of closes, every order of the two streams' three
+/// steps that keeps each stream's own order (20), and both drain cadences. On the heap
+/// tiers, which miri runs, 3² × 2² × 20 × 2 = 1440. On the bare tier, 4² pairs of kills,
+/// of which the four pairing a capacity rejection with an accepted stream keep only the
+/// 10 orders where the rejection comes first: (12 × 20 + 4 × 10) × 2² × 2 = 2240.
+#[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+const T3_RUNS: u32 = 2240;
+#[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+const T3_RUNS: u32 = 1440;
+
+/// The code T3's explicit kills reset with.
+const EXPLICIT_CODE: u64 = h3_proto::H3Error::RequestCancelled.code();
+/// The code T3's unrelated abort `Z` resets with.
+const Z_CODE: u64 = h3_proto::H3Error::GeneralProtocol.code();
+/// The code T3's peer resets with.
+const PEER_CODE: u64 = h3_proto::H3Error::RequestCancelled.code();
+
+/// What one T3 run saw leave the connection. Per stream (A, B, then the unrelated Z): the
+/// number of `RESET_STREAM`s and the last one's code. And the signals that broke a rule:
+/// a `STOP_SENDING` after the stream's peer half had closed, or a signal for any other
+/// stream.
+#[derive(Default)]
+struct T3Seen {
+  resets: [u32; 3],
+  codes: [u64; 3],
+  stop_after_close: u32,
+  stray: u32,
+}
+
+/// Polls every queued transmit, tallying T3's abort signals into `seen`. `streams` are A,
+/// B and Z; `closed[i]` says whether `streams[i]`'s peer half has closed.
+fn t3_drain(
+  server: &mut BorrowedConnection<'_, '_, '_, '_, '_, h3_proto::Server, h3_proto::General>,
+  streams: [StreamId; 3],
+  closed: [bool; 3],
+  seen: &mut T3Seen,
+) {
+  while let Some(t) = server.poll_transmit() {
+    match t.kind() {
+      h3_proto::StreamKind::ResetStream { id, code } => {
+        match streams.iter().position(|&s| s == id) {
+          Some(i) => {
+            seen.resets[i] += 1;
+            seen.codes[i] = code;
+          }
+          None => seen.stray += 1,
+        }
+      }
+      h3_proto::StreamKind::StopSending { id, .. } => match streams.iter().position(|&s| s == id) {
+        Some(i) if closed[i] => seen.stop_after_close += 1,
+        Some(_) => {}
+        None => seen.stray += 1,
+      },
+      _ => {}
+    }
+  }
+}
+
+/// Kills stream `id` the `kill` way; returns the code its `RESET_STREAM` must carry.
+fn t3_kill(
+  server: &mut BorrowedConnection<'_, '_, '_, '_, '_, h3_proto::Server, h3_proto::General>,
+  kill: Kill,
+  id: StreamId,
+  scratch: &mut [u8],
+) -> u64 {
+  match kill {
+    Kill::Explicit => {
+      server.reset_stream(id, EXPLICIT_CODE);
+      EXPLICIT_CODE
+    }
+    Kill::Carrier => {
+      let mut frames = server
+        .handle_stream(id, MALFORMED_REQUEST, scratch)
+        .expect("iterator");
+      match frames.next() {
+        Err(e) => e.code(),
+        Ok(_) => panic!("a malformed request is a stream error"),
+      }
+    }
+    Kill::Goaway => {
+      server.provide_stream(StreamRole::Request, id);
+      h3_proto::H3Error::RequestRejected.code()
+    }
+    #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+    Kill::Capacity => {
+      server.provide_stream(StreamRole::Request, id);
+      h3_proto::H3Error::RequestRejected.code()
+    }
+  }
+}
+
+/// Whether T3 can run `kills` in the step order `mask`. On the bare tier a capacity
+/// rejection must come before its partner's kill when the partner is an accepted stream:
+/// that kill frees a store slot, which would let the rejected request in.
+fn t3_order_possible(kills: [Kill; 2], mask: u8) -> bool {
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  {
+    let accepted = |k: Kill| matches!(k, Kill::Explicit | Kill::Carrier);
+    // Each stream's first step is its kill, so A kills first exactly when step 0 is A's.
+    let a_first = (mask & 1) != 0;
+    if kills[0] == Kill::Capacity && accepted(kills[1]) && !a_first {
+      return false;
+    }
+    if kills[1] == Kill::Capacity && accepted(kills[0]) && a_first {
+      return false;
+    }
+  }
+  #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
+  let _ = (kills, mask);
+  true
+}
+
+/// One T3 run. `kills` and `closes` are A's and B's; step `pos` (of six) is A's when bit
+/// `pos` of `mask` is set, else B's. Each stream's own steps run in order: its kill, late
+/// bytes, then the peer's close. `eager` drains every transmit after each step; otherwise
+/// only at the end, when the reset channel holds up to three required aborts (Z's, and
+/// A's and B's).
+fn t3_run(kills: [Kill; 2], closes: [Close; 2], mask: u8, eager: bool) {
+  let case = format!("kills={kills:?} closes={closes:?} mask={mask:06b} eager={eager}");
+  general_connection!(server, h3_proto::Server);
+  server.start().expect("start");
+  while server.poll_transmit().is_some() {}
+  let mut scratch = [0u8; 256];
+  if let Ok(mut frames) = server.handle_stream(StreamId::new(2), PEER_CONTROL, &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  // Z: an unrelated required abort, undrained until the driver polls.
+  let z = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, z);
+  server.reset_stream(z, Z_CODE);
+  // Accepted streams take 12, 16, …; capacity rejections the holes 4 and 8 below them, so
+  // below any GOAWAY identifier too; GOAWAY rejections the identifier and above.
+  let mut ids = [StreamId::new(0); 2];
+  let mut next = 12u64;
+  for (id, kill) in ids.iter_mut().zip(kills) {
+    if matches!(kill, Kill::Explicit | Kill::Carrier) {
+      *id = StreamId::new(next);
+      next += 4;
+      server.provide_stream(StreamRole::Request, *id);
+    }
+  }
+  #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
+  if kills.contains(&Kill::Capacity) {
+    // Fill the store's three slots, so a capacity rejection stays one.
+    while next < 12 + 4 * 3 {
+      server.provide_stream(StreamRole::Request, StreamId::new(next));
+      next += 4;
+    }
+    let mut hole = 4u64;
+    for (id, kill) in ids.iter_mut().zip(kills) {
+      if kill == Kill::Capacity {
+        *id = StreamId::new(hole);
+        hole += 4;
+      }
+    }
+  }
+  if kills.contains(&Kill::Goaway) {
+    let mut at = server
+      .goaway()
+      .expect("goaway")
+      .expect("a GOAWAY identifier");
+    for (id, kill) in ids.iter_mut().zip(kills) {
+      if kill == Kill::Goaway {
+        *id = StreamId::new(at);
+        at += 4;
+      }
+    }
+  }
+  let streams = [ids[0], ids[1], z];
+  let mut expected = [0u64, 0, Z_CODE];
+  let mut closed = [false; 3];
+  let mut steps = [0u8; 2];
+  let mut seen = T3Seen::default();
+  for pos in 0..6u8 {
+    let x = usize::from((mask & (1 << pos)) == 0);
+    let id = ids[x];
+    match steps[x] {
+      0 => expected[x] = t3_kill(&mut server, kills[x], id, &mut scratch),
+      1 => {
+        let mut frames = server
+          .handle_stream(id, LATE_DATA, &mut scratch)
+          .expect("late bytes on a spent id are absorbed");
+        assert!(
+          matches!(frames.next(), Ok(None)),
+          "late bytes yield nothing: {case}"
+        );
+      }
+      _ => {
+        match closes[x] {
+          Close::Fin => server.handle_stream_fin(id),
+          Close::Reset => server.handle_stream_reset(id, PEER_CODE),
+        }
+        closed[x] = true;
+      }
+    }
+    steps[x] += 1;
+    if eager {
+      t3_drain(&mut server, streams, closed, &mut seen);
+    }
+  }
+  t3_drain(&mut server, streams, closed, &mut seen);
+  assert_eq!(server.poll_event(), None, "no connection error: {case}");
+  assert_eq!(
+    seen.resets,
+    [1, 1, 1],
+    "one RESET_STREAM per stream: {case}"
+  );
+  assert_eq!(seen.codes, expected, "each with its original code: {case}");
+  assert_eq!(
+    seen.stop_after_close, 0,
+    "no STOP_SENDING once the peer half closed: {case}"
+  );
+  assert_eq!(seen.stray, 0, "no signal for any other stream: {case}");
+}
+
+#[test]
+fn spent_ids_in_every_order_never_fail_and_reset_once() {
+  // T3, #105 round 19's family in every order of a small set. Two request streams, A and
+  // B, are each killed one of the `T3_KILLS` ways, then get late bytes, then their peer's
+  // FIN or RESET_STREAM. The six steps run in every interleaving that keeps each stream's
+  // own order, with the driver draining its transmits after every step or only at the end
+  // — when an unrelated required abort, Z, is pending too, so the reset channel holds up
+  // to three. Every run: no connection error, exactly one RESET_STREAM per stream with
+  // its original code, and STOP_SENDING only while the stream's peer half is open, for a
+  // driver that provides each id once. `T3_RUNS` states the size.
+  let mut runs = 0u32;
+  for ka in T3_KILLS {
+    for kb in T3_KILLS {
+      for ca in [Close::Fin, Close::Reset] {
+        for cb in [Close::Fin, Close::Reset] {
+          for mask in 0u8..64 {
+            if mask.count_ones() != 3 || !t3_order_possible([ka, kb], mask) {
+              continue;
+            }
+            t3_run([ka, kb], [ca, cb], mask, false);
+            t3_run([ka, kb], [ca, cb], mask, true);
+            runs += 2;
+          }
+        }
+      }
+    }
+  }
+  assert_eq!(runs, T3_RUNS);
+}
+
+#[test]
+fn spent_request_ids_never_take_a_uni_slot() {
+  // T4, uni isolation, proven by behaviour (the bare tier's table cannot be inspected):
+  // after many deliveries on spent client-initiated bidirectional ids, with first bytes
+  // `0x00` (the control type), `0x01` (push), `0x21` (GREASE) and `0x40` (half a varint),
+  // the inbound-uni table has exactly the slots the peer's control stream left —
+  // `UNI_TRACKING_CAP - 1` distinct new uni streams fit and the next is
+  // H3_EXCESSIVE_LOAD — and the peer's SETTINGS are as delivered.
+  general_connection!(server, h3_proto::Server);
+  server.start().expect("start");
+  while server.poll_transmit().is_some() {}
+  let mut scratch = [0u8; 256];
+  let control: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
+  if let Ok(mut frames) = server.handle_stream(StreamId::new(2), control, &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  // Spent ids: the even ones reset by us, the odd ones never provided.
+  for n in 0..8u64 {
+    let id = StreamId::new(4 * n);
+    if n % 2 == 0 {
+      server.provide_stream(StreamRole::Request, id);
+      server.reset_stream(id, h3_proto::H3Error::RequestCancelled.code());
+      while server.poll_transmit().is_some() {}
+    }
+    for first in [0x00u8, 0x01, 0x21, 0x40] {
+      let late = [first, 0x04, 0x00];
+      let mut frames = server
+        .handle_stream(id, &late, &mut scratch)
+        .expect("bytes on a spent request id are absorbed");
+      assert!(
+        matches!(frames.next(), Ok(None)),
+        "no frame on spent id {}",
+        4 * n
+      );
+    }
+  }
+  assert_eq!(server.poll_event(), None, "no connection error");
+  assert!(
+    server
+      .peer_settings()
+      .is_some_and(|settings| settings.enable_connect_protocol()),
+    "the peer's SETTINGS are as delivered"
+  );
+  let free = (UNI_TRACKING_CAP - 1) as u64;
+  for k in 0..free {
+    let mut frames = server
+      .handle_stream(StreamId::new(6 + 4 * k), &[0x21], &mut scratch)
+      .expect("a new GREASE stream fits");
+    assert!(matches!(frames.next(), Ok(None)));
+  }
+  assert_eq!(
+    server
+      .handle_stream(StreamId::new(6 + 4 * free), &[0x21], &mut scratch)
+      .err(),
+    Some(h3_proto::H3Error::ExcessiveLoad),
+    "the next uni stream overflows the table"
+  );
 }

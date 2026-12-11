@@ -193,6 +193,21 @@ peer reset (`handle_stream_reset`), `open_with` / `accept_with` return
 call is a no-op `Ok(())`, never a duplicate control stream) and terminal once
 closing.
 
+### Stream IDs
+
+A `StreamId` is the QUIC stream ID (RFC 9000 §2.1) the driver's QUIC stack
+assigned, not an opaque handle: the core reads its two low bits. A request stream
+must be client-initiated bidirectional (RFC 9114 §6.1), so
+`provide_stream(StreamRole::Request, id)` with any other id fails the connection
+with `H3_STREAM_CREATION_ERROR`, and `open_request` refuses it. An inbound id with
+no request entry is routed by its type: a unidirectional id is a new or tracked
+uni stream; a bidirectional id is a spent request stream (reset, retired, rejected,
+or never provided) whose bytes are absorbed, so a request's bytes must follow its
+`provide_stream`; and on a client a server-initiated bidirectional id is
+`H3_STREAM_CREATION_ERROR`. The driver provides or opens each request stream once
+per QUIC stream (RFC 9114 §4.1); the core does not detect an id reused after its
+abort was polled.
+
 ### Lifecycle
 
 Internally the connection is a single explicit state machine, moving through the

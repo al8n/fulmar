@@ -34,9 +34,8 @@ fn connection_value_is_small_with_handle_backed_storage() {
   // buffers. On the heap tiers the transmit ring additionally holds one optional
   // refcounted DATA body (`DataBuf`) per slot so queued DATA is vectored
   // zero-copy; those are still small handles (a refcounted pointer each), but
-  // `TX_N` of them widen the inline ring past the original 1 KiB bound. The
-  // reset-id tombstone set (absorbing late bytes on a just-reset request id) is a
-  // small `Vec` handle on the heap tiers — a few inline words — hence the ceiling here.
+  // `TX_N` of them widen the inline ring past the original 1 KiB bound, hence the
+  // ceiling here.
   assert!(
     borrowed < 1320,
     "borrowed connection should only store buffer handles and state, got {borrowed}"
@@ -2248,21 +2247,21 @@ fn reset_purges_queued_same_stream_data() {
 }
 
 // A stream-scoped reset REMOVES the bidi request entry, but the driver may still deliver
-// buffered bytes on that id afterwards (QUIC streams are unordered). Without a tombstone a
-// store-absent id falls through to the inbound-uni classifier, where a DATA frame's `0x00`
-// type byte aliases the control stream type (`STREAM_TYPE_CONTROL == FrameType::Data ==
-// 0x00`): the payload would be reparsed as a uni/control stream and corrupt control state
-// / fail the whole connection — breaking the per-stream isolation the reset is supposed to
-// guarantee. The tombstone makes `handle_stream` ABSORB the bytes instead: no uni
-// classification, no control/QPACK mutation, no `ConnError`, the connection and every
-// other stream stay live.
+// buffered bytes on that id afterwards (QUIC streams are unordered). Were a store-absent
+// id to fall through to the inbound-uni classifier, a DATA frame's `0x00` type byte would
+// alias the control stream type (`STREAM_TYPE_CONTROL == FrameType::Data == 0x00`): the
+// payload would be reparsed as a uni/control stream and corrupt control state / fail the
+// whole connection — breaking the per-stream isolation the reset is supposed to guarantee.
+// The id's type (client-initiated bidirectional, RFC 9000 §2.1) makes `handle_stream`
+// ABSORB the bytes instead: no uni classification, no control/QPACK mutation, no
+// `ConnError`, the connection and every other stream stay live.
 #[test]
 fn general_reset_id_late_bytes_are_absorbed_not_uni_classified() {
   let mut h = Harness::<General>::new();
   // Two established general streams: A (reset below) and B (must survive A's reset).
   let id_a = h.establish_general_get(StreamId::new(0));
   let id_b = add_general_get(&mut h, StreamId::new(4));
-  // Reset A (driver-requested per-stream cancel): A's entry is freed, A is tombstoned.
+  // Reset A (driver-requested per-stream cancel): A's entry is freed.
   h.server.reset_stream(id_a, H3Error::RequestRejected.code());
   assert!(h.server.stream_is_gone(id_a), "the reset stream A is freed");
   // The driver now delivers late buffered DATA on A (already in flight when the reset
@@ -2312,8 +2311,7 @@ fn general_reset_id_late_bytes_are_absorbed_not_uni_classified() {
 
 // FIN half: a FIN arriving on a just-reset bidi request id is the driver reporting the
 // stream fully closed. It must be absorbed cleanly — no `PeerClosed` (the stream was reset,
-// not gracefully half-closed), no error, no re-classification — and it CLEARS the tombstone
-// so the set stays bounded to reset-but-not-yet-closed ids.
+// not gracefully half-closed), no error, no re-classification.
 #[test]
 fn general_reset_id_late_fin_is_absorbed_cleanly() {
   let mut h = Harness::<General>::new();
@@ -2344,19 +2342,16 @@ fn general_reset_id_late_fin_is_absorbed_cleanly() {
   );
 }
 
-// The reset tombstone is STRUCTURAL — a live tombstone is NEVER evicted under churn. A peer
-// can hold MANY reset-but-unclosed request ids at once, more than `RESET_CAP`. The set is
-// bounded by the actual concurrent-stream limit and never evicts a live tombstone, so even
-// the FIRST-reset id is STILL absorbed: late bytes on a still-tombstoned id never fall
-// through `handle_stream` as an unknown id and get parsed as a NEW inbound uni stream (a
-// DATA frame's `0x00` aliases the control type).
+// A peer can hold MANY reset-but-unclosed request ids at once, more than `RESET_CAP`.
+// Absorbing their late bytes needs no per-stream state — the id's type routes them — so
+// even the FIRST-reset id is STILL absorbed: late bytes on it are never parsed as a NEW
+// inbound uni stream (a DATA frame's `0x00` aliases the control type).
 #[test]
-fn many_reset_ids_first_tombstone_not_evicted_under_churn() {
+fn many_reset_ids_first_reset_id_still_absorbed_under_churn() {
   let mut h = Harness::<General>::new();
   h.exchange_settings();
   // Open and establish `RESET_CAP + 2` general streams (bidi client ids 0, 4, 8, …), then
-  // reset every one WITHOUT closing it — so all their tombstones must be live at once,
-  // exceeding `RESET_CAP`.
+  // reset every one WITHOUT closing it — more reset-but-unclosed ids than `RESET_CAP`.
   let count = super::queue::RESET_CAP + 2;
   let mut ids = Vec::new();
   for i in 0..count {
@@ -2374,15 +2369,14 @@ fn many_reset_ids_first_tombstone_not_evicted_under_churn() {
   // Reset all `count` streams (driver-requested per-stream cancel), none closed afterwards.
   // Drain the `RESET_STREAM` transmit after each so the dedicated reset CHANNEL (bounded at
   // `RESET_CAP`) stays within bound — the driver emits each abort promptly — while the
-  // TOMBSTONES accumulate (they clear only on close, which never happens here). So all
-  // `count > RESET_CAP` tombstones are live at once.
+  // reset-but-unclosed ids accumulate (no close ever arrives here).
   for &id in &ids {
     h.server.reset_stream(id, H3Error::RequestRejected.code());
     assert!(h.server.stream_is_gone(id), "each reset stream is freed");
     while h.server.poll_transmit().is_some() {}
   }
-  // Late buffered DATA arrives on the FIRST-reset id — the earliest tombstone. It must
-  // STILL be absorbed (not uni-classified).
+  // Late buffered DATA arrives on the FIRST-reset id. It must STILL be absorbed (not
+  // uni-classified).
   let first = ids[0];
   let late = data_frame(b"late-on-first");
   let mut scratch = std::vec![0u8; 2048];
@@ -2393,12 +2387,12 @@ fn many_reset_ids_first_tombstone_not_evicted_under_churn() {
       .expect("handle_stream builds an (empty) iterator for the first-reset id");
     assert!(
       matches!(frames.next(), Ok(None)),
-      "late bytes on the first-reset id yield no frame and no error (tombstone survived)"
+      "late bytes on the first-reset id yield no frame and no error"
     );
   }
   assert!(
     !h.server.is_failed(),
-    "the first tombstone was not evicted: late bytes absorbed, connection survives"
+    "late bytes on the first-reset id are absorbed: the connection survives"
   );
   assert!(
     !matches!(h.server.poll_event(), Some(Event::ConnError(_))),
@@ -2416,16 +2410,14 @@ fn many_reset_ids_first_tombstone_not_evicted_under_churn() {
   );
 }
 
-// A PEER-initiated reset records NO tombstone, so repeated peer resets do NOT grow the
-// tombstone set unbounded (heap tiers) / fail it closed (bare tier). A peer `RESET_STREAM`
-// terminates the peer's SENDING side — it is itself the close signal, with no guaranteed
-// later FIN/reset to clear a tombstone — so there is nothing late to absorb and a tombstone
-// would leak.
+// Many PEER-initiated resets, far more than the bounded reset channel holds, each free their
+// stream and never fail the connection: a peer `RESET_STREAM` terminates the peer's SENDING
+// side, and nothing about the stream outlives its freed entry.
 #[test]
-fn many_peer_resets_record_no_tombstones() {
+fn many_peer_resets_free_their_streams_and_never_fail() {
   let mut h = Harness::<General>::new();
-  // Open and establish many general streams, far more than the bounded reset/tombstone cap
-  // (`RESET_CAP` == `RESET_TOMBSTONE_CAP`), then PEER-reset every one without any local reset.
+  // Open and establish many general streams, far more than the bounded reset channel
+  // (`RESET_CAP`), then PEER-reset every one without any local reset.
   let count = super::queue::RESET_CAP + 8;
   let mut ids = Vec::new();
   for i in 0..count {
@@ -2437,14 +2429,8 @@ fn many_peer_resets_record_no_tombstones() {
     }
     ids.push(id);
   }
-  // No tombstones exist before any reset.
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    0,
-    "no tombstones before any reset"
-  );
-  // The PEER resets every stream (the inbound `handle_stream_reset` path). Each is freed,
-  // the connection stays live, and crucially NONE is tombstoned.
+  // The PEER resets every stream (the inbound `handle_stream_reset` path). Each is freed
+  // and the connection stays live.
   for &id in &ids {
     h.server
       .handle_stream_reset(id, H3Error::RequestCancelled.code());
@@ -2453,44 +2439,14 @@ fn many_peer_resets_record_no_tombstones() {
       "each peer-reset stream is freed"
     );
   }
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    0,
-    "peer resets record NO tombstones — the set cannot grow unbounded / fail closed"
-  );
   // The connection survived all `count` peer resets (no `ExcessiveLoad` fail-closed).
   assert!(
     !h.server.is_failed(),
-    "many peer resets must not fail the connection (no tombstone leak / overflow)"
+    "many peer resets must not fail the connection"
   );
   assert!(
     !matches!(h.server.poll_event(), Some(Event::ConnError(_))),
     "no ConnError from peer-reset churn"
-  );
-}
-
-// A LOCAL reset still tombstones (the peer may have in-flight bytes), and the tombstone
-// clears on close — so the LOCAL path's bounded growth holds. Only the peer-reset path skips
-// the tombstone, not the local one.
-#[test]
-fn local_reset_still_tombstones_and_clears_on_close() {
-  let mut h = Harness::<General>::new();
-  let id = h.establish_general_get(StreamId::new(0));
-  assert_eq!(h.server.reset_tombstone_count(), 0, "no tombstone yet");
-  // A LOCAL reset DOES tombstone (late peer bytes must be absorbed, not uni-classified).
-  h.server.reset_stream(id, H3Error::RequestRejected.code());
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    1,
-    "a local reset tombstones the freed id (late bytes absorbed)"
-  );
-  // The driver reports the stream fully closed (FIN): the tombstone clears, set back to zero.
-  while h.server.poll_transmit().is_some() {}
-  h.server.handle_stream_fin(id);
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    0,
-    "the tombstone clears once the stream is reported fully closed"
   );
 }
 
@@ -5485,16 +5441,14 @@ fn duplicate_open_request_same_id_is_rejected_and_enqueues_no_second_headers() {
   );
 }
 
-// A reset request id is SINGLE-USE — re-opening it while it is reset-but-not-yet-closed
-// (still tombstoned) is REJECTED with `StreamCreation`, and enqueues NO HEADERS. A QUIC
-// stream id is single-use (RFC 9114 §4.1); the reset removed the store entry but the
-// tombstone (absorbing the peer's late in-flight bytes) outlives the entry until the driver
-// reports the stream closed, so the duplicate check — which keys only on `streams` — would
-// NOT catch the reuse. Re-registering the id would be a single-use violation, and later
-// inbound bytes would be swallowed by the tombstone guard before the store lookup, wedging
-// the stream.
+// A locally reset request id cannot be re-opened while its abort is still pending: the reset
+// freed the store entry and recorded the abort, and until that abort is polled a re-open is
+// refused with `StreamCreation`, enqueuing NO HEADERS behind it. After the abort is polled
+// the core keeps no record of the id, so opening each request stream once is the driver's
+// contract (RFC 9114 §4.1). The FIN-triggered twin is
+// `repeated_open_request_rejected_while_pending_reset_is_queued`.
 #[test]
-fn open_request_on_reset_tombstoned_id_is_rejected_single_use() {
+fn open_request_on_a_locally_reset_id_is_rejected_while_its_abort_is_pending() {
   let mut h = Harness::<General>::new();
   h.exchange_settings();
   let id = StreamId::new(0);
@@ -5506,31 +5460,38 @@ fn open_request_on_reset_tombstoned_id_is_rejected_single_use() {
   ];
   h.client.open_request(id, get).expect("first open_request");
   while h.client.poll_transmit().is_some() {}
-  // LOCALLY reset the stream (driver-requested cancel): the entry is freed and the id is
-  // tombstoned (so the peer's late in-flight bytes are absorbed until it FINs/resets).
-  h.client.reset_stream(id, H3Error::RequestRejected.code());
+  // LOCALLY reset the stream (driver-requested cancel): the entry is freed and the abort is
+  // recorded, not yet polled.
+  let code = H3Error::RequestCancelled.code();
+  h.client.reset_stream(id, code);
   assert!(h.client.stream_is_gone(id), "the reset stream is freed");
-  // Drain the RESET_STREAM so the only later transmit could be a (forbidden) re-open HEADERS.
-  while h.client.poll_transmit().is_some() {}
-  // Re-opening the SAME id while still tombstoned is REJECTED — a reset id is single-use.
+  // Re-opening the SAME id while its abort is pending is REJECTED.
   assert_eq!(
     h.client.open_request(id, get),
     Err(Error::Protocol(H3Error::StreamCreation)),
-    "re-opening a reset (tombstoned) id is rejected: a QUIC stream id is single-use"
-  );
-  // Crucially: NO HEADERS (and no other transmit) was enqueued on the spent id, and no
-  // fresh entry was registered.
-  assert!(
-    h.client.poll_transmit().is_none(),
-    "the rejected re-open enqueues NO HEADERS on the single-use id"
+    "re-opening an id whose abort is still pending is rejected"
   );
   assert!(
     h.client.stream_is_gone(id),
-    "the rejected re-open registered no fresh entry on the reset id"
+    "the rejected re-open registered no fresh entry"
+  );
+  // The only transmits are the pending abort's — both halves, the peer's still being open —
+  // and NO HEADERS follow them.
+  assert_eq!(
+    h.client.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream { id, code })
+  );
+  assert_eq!(
+    h.client.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::StopSending { id, code })
+  );
+  assert!(
+    h.client.poll_transmit().is_none(),
+    "the rejected re-open enqueues NO HEADERS"
   );
   assert!(
     !h.client.is_failed(),
-    "refusing a single-use id reuse is not connection-fatal"
+    "refusing a re-open inside the pending window is not connection-fatal"
   );
 }
 
@@ -6462,8 +6423,8 @@ fn client_final_then_fin_on_general_emits_no_connection_peer_closed() {
 // the peer FINs FIRST, then a later `finish` closes the local half — must retire it too:
 // `finish` consults `peer_closed` so the entry does not leak (which would consume
 // `StreamStore` capacity on bare tiers and grow heap state under normal
-// peer-FIN-then-finish churn). A clean full close is NORMAL COMPLETION, not a reset, so the
-// id is NOT tombstoned.
+// peer-FIN-then-finish churn). A clean full close is NORMAL COMPLETION, not a reset, so no
+// abort is recorded.
 #[test]
 fn general_full_close_retires_stream_in_both_orders() {
   // Order (b): the peer FINs FIRST, then the local side `finish`es. The peer FIN records
@@ -6500,12 +6461,7 @@ fn general_full_close_retires_stream_in_both_orders() {
     None,
     "retiring on local finish pushes no connection-level event"
   );
-  // The retirement is normal completion, not a reset: no tombstone, no RESET_STREAM.
-  assert_eq!(
-    h.server.reset_tombstone_count(),
-    0,
-    "a clean full close is not a reset (no tombstone)"
-  );
+  // The retirement is normal completion, not a reset: no RESET_STREAM.
   // Drain the queued FIN; assert no RESET_STREAM rode along.
   while let Some(t) = h.server.poll_transmit() {
     assert!(
@@ -10398,11 +10354,11 @@ fn a_pending_goaway_goes_out_once_purged_slots_free_the_ring() {
 }
 
 #[test]
-fn rejected_streams_leave_no_tombstones() {
-  // Each rejected stream's FIN arrives before its abort is polled. A per-stream
-  // tombstone would be cleared by that FIN and recreated by the next reconcile, with
-  // nothing left to clear it, so the set would grow by one per rejection. The fixed
-  // GOAWAY cutoff recognises rejected streams without one.
+fn rejected_streams_closed_before_their_abort_is_polled_never_fail() {
+  // Each rejected stream's FIN arrives before its abort is polled, six times over. A
+  // rejection keeps no per-stream state — the fixed GOAWAY cutoff decides it, and the
+  // rejected id is never registered — so nothing accumulates, and the stream's late
+  // bytes and close are absorbed as a spent request id.
   let mut s = Connection::<Server, General>::new();
   start_and_open_setup(&mut s, 7);
   assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
@@ -10415,11 +10371,6 @@ fn rejected_streams_leave_no_tombstones() {
     s.handle_stream_fin(id);
     drain_transmits(&mut s);
   }
-  assert_eq!(
-    s.reset_tombstone_count(),
-    0,
-    "no tombstone outlives its stream"
-  );
   assert!(!s.is_failed());
   // Late bytes on a rejected stream are still absorbed. These would read as a second
   // control stream — an H3_STREAM_CREATION_ERROR — if misrouted as a new uni stream.
@@ -11607,11 +11558,11 @@ fn duplicate_peer_control_stream_fails_across_explicit_and_auto_registration() {
 }
 
 #[test]
-fn polling_required_reset_after_peer_fin_or_reset_does_not_recreate_tombstone() {
+fn deferred_reset_closed_by_peer_before_poll_emits_once_without_stop_sending() {
   // If a deferred required reset is recorded (e.g. local HEADERS accumulator overflow)
-  // and peer FIN or peer RESET arrives BEFORE `poll_transmit`, reconciliation runs once
-  // and the tombstone is cleared. Polling the queued required reset afterwards must NOT
-  // recreate the closed stream's tombstone.
+  // and peer FIN or peer RESET arrives BEFORE `poll_transmit`, reconciliation runs once:
+  // the queued `RESET_STREAM` is emitted exactly once with its original code, and the
+  // peer-closed stream's `STOP_SENDING` is dropped — six times over.
   let mut hdr = [0u8; 16];
   let claim = (HDR_CAP + 1) as u64;
   let hn =
@@ -11645,11 +11596,6 @@ fn polling_required_reset_after_peer_fin_or_reset_does_not_recreate_tombstone() 
       })
     );
     assert!(c.poll_transmit().is_none());
-    assert_eq!(
-      c.reset_tombstones.len(),
-      0,
-      "tombstone must not be recreated after peer close + reset poll (iter {i})"
-    );
   }
 }
 
@@ -11832,10 +11778,11 @@ fn push_promise_on_request_stream_is_frame_unexpected_for_server_and_id_error_fo
 }
 
 #[test]
-fn fin_triggered_and_post_fin_resets_leave_no_tombstones() {
-  // Peer FIN ends the peer's sending half permanently: neither a FIN-triggered
-  // `RequestIncomplete` reset nor an application `reset_stream` after clean peer FIN
-  // (observed or abandoned) may insert a tombstone that no later close can ever clear.
+fn fin_triggered_and_post_fin_resets_emit_one_reset_without_stop_sending() {
+  // Peer FIN ends the peer's sending half permanently, so neither a FIN-triggered
+  // `RequestIncomplete` reset nor an application `reset_stream` after a clean peer FIN
+  // (observed or abandoned) asks for `STOP_SENDING`: each emits exactly one
+  // `RESET_STREAM`, six times over.
   let get = request_headers_frame(&GET_REQUEST[..]);
   let mut scratch = std::vec![0u8; 512];
 
@@ -11853,11 +11800,6 @@ fn fin_triggered_and_post_fin_resets_leave_no_tombstones() {
       })
     );
     assert!(s.poll_transmit().is_none());
-    assert_eq!(
-      s.reset_tombstone_count(),
-      0,
-      "FIN-triggered RequestIncomplete reset must not retain a tombstone (iter {i})"
-    );
   }
 
   // Case B: application `reset_stream` after a clean peer FIN (observed request).
@@ -11879,16 +11821,10 @@ fn fin_triggered_and_post_fin_resets_leave_no_tombstones() {
       })
     );
     assert!(s.poll_transmit().is_none());
-    assert_eq!(
-      s.reset_tombstone_count(),
-      0,
-      "application reset after clean peer FIN must not retain a tombstone (iter {i})"
-    );
   }
 
   // Case C: abandoned unobserved server stream clean FIN already rejects with
-  // `H3_REQUEST_REJECTED` (first code wins); a follow-up `reset_stream` is a no-op and
-  // leaves zero tombstones.
+  // `H3_REQUEST_REJECTED` (first code wins); a follow-up `reset_stream` is a no-op.
   let mut s = general_server_handshaking_with_peer_settings();
   let id = StreamId::new(0);
   s.provide_stream(StreamRole::Request, id);
@@ -11905,7 +11841,6 @@ fn fin_triggered_and_post_fin_resets_leave_no_tombstones() {
     })
   );
   assert!(s.poll_transmit().is_none());
-  assert_eq!(s.reset_tombstone_count(), 0);
 }
 
 #[test]
@@ -12208,13 +12143,12 @@ fn abandoned_general_stream_retires_on_clean_fin_when_send_closed() {
     c.stream_is_gone(s0),
     "abandoned General stream must retire once both halves are cleanly closed"
   );
-  assert_eq!(c.reset_tombstone_count(), 0);
 }
 
 #[test]
 fn repeated_open_request_rejected_while_pending_reset_is_queued() {
-  // After a FIN-triggered incomplete-response reset (which skips tombstoning because
-  // peer FIN already arrived, and uses `H3_MESSAGE_ERROR` on a General client per
+  // After a FIN-triggered incomplete-response reset (which asks for no `STOP_SENDING`
+  // because peer FIN already arrived, and uses `H3_MESSAGE_ERROR` on a General client per
   // RFC 9114 §8.1), repeating `open_request` on the same ID before polling the queued
   // `RESET_STREAM` must be rejected with `StreamCreation` so fresh HEADERS are never
   // enqueued behind the pending abort.
@@ -12296,7 +12230,6 @@ fn client_decoder_limit_after_finish_emits_reset_and_stop_sending() {
     })
   );
   assert!(c.poll_transmit().is_none());
-  assert_eq!(c.reset_tombstone_count(), 0);
 }
 
 #[test]
@@ -12438,7 +12371,7 @@ fn dropped_general_final_response_skips_legal_data_and_catches_malformed_trailer
 fn explicit_general_reset_emits_stop_sending_when_peer_open_and_suppresses_on_close() {
   // RFC 9114 §4.1.1: cancelling a stream whose peer send half is still open emits
   // `RESET_STREAM` followed by `STOP_SENDING`; a peer FIN arriving before `STOP_SENDING`
-  // is polled suppresses it and clears the tombstone.
+  // is polled suppresses it.
   let s0 = StreamId::new(0);
   let mut c = general_client_after_peer_settings();
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
@@ -12461,7 +12394,7 @@ fn explicit_general_reset_emits_stop_sending_when_peer_open_and_suppresses_on_cl
   );
   assert!(c.poll_transmit().is_none());
 
-  // Sibling: peer FIN after `ResetStream` suppresses `StopSending` and clears tombstone.
+  // Sibling: peer FIN after `ResetStream` suppresses `StopSending`.
   let mut c = general_client_after_peer_settings();
   c.open_request(s0, &GET_REQUEST[..]).expect("open s0");
   assert_eq!(drain_transmits(&mut c), 1);
@@ -12475,7 +12408,6 @@ fn explicit_general_reset_emits_stop_sending_when_peer_open_and_suppresses_on_cl
   );
   c.handle_stream_fin(s0);
   assert!(c.poll_transmit().is_none());
-  assert_eq!(c.reset_tombstone_count(), 0);
 }
 
 #[test]
@@ -12483,7 +12415,7 @@ fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
   // Dropping request HEADERS before observation leaves a General server stream in
   // `Idle` and unobserved (never delivered to the application). Clean peer FIN must
   // reject the response half with `H3_REQUEST_REJECTED` (safe retry per RFC 9114
-  // §4.1.1) and release the slot, with no tombstone and no `STOP_SENDING`.
+  // §4.1.1) and release the slot, with no `STOP_SENDING`.
   let mut s = general_server_handshaking_with_peer_settings();
   let s0 = StreamId::new(0);
   let get = request_headers_frame(&GET_REQUEST[..]);
@@ -12499,7 +12431,6 @@ fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
     s.stream_is_gone(s0),
     "unobserved abandoned General server request must release its slot on clean FIN"
   );
-  assert_eq!(s.reset_tombstone_count(), 0);
   assert_eq!(
     s.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
@@ -12511,11 +12442,10 @@ fn abandoned_unobserved_general_server_request_retires_on_clean_fin() {
 }
 
 #[test]
-fn tunnel_reset_after_peer_reset_emits_only_reset_stream_and_no_tombstone() {
+fn tunnel_reset_after_peer_reset_emits_only_reset_stream() {
   // After peer `RESET_STREAM` on a Tunnel stream (both live and abandoned), the peer's
   // sending half is already closed (RFC 9000 §3.5). A later explicit `reset_stream`
-  // must emit only the local `RESET_STREAM` — no obsolete `STOP_SENDING` and no
-  // permanent tombstone.
+  // must emit only the local `RESET_STREAM` — no obsolete `STOP_SENDING`.
   let req_id = StreamId::new(0);
   let get_connect = request_headers_frame(&CONNECT_REQUEST[..]);
   let mut scratch = std::vec![0u8; 512];
@@ -12546,7 +12476,6 @@ fn tunnel_reset_after_peer_reset_emits_only_reset_stream_and_no_tombstone() {
     s.poll_transmit().is_none(),
     "no obsolete STOP_SENDING after peer RESET_STREAM on live tunnel"
   );
-  assert_eq!(s.reset_tombstone_count(), 0);
 
   // Case 2: abandoned unobserved tunnel stream receives peer RESET_STREAM, then local reset.
   let mut s = server_handshaking_with_peer_settings();
@@ -12570,7 +12499,6 @@ fn tunnel_reset_after_peer_reset_emits_only_reset_stream_and_no_tombstone() {
     s.poll_transmit().is_none(),
     "no obsolete STOP_SENDING after peer RESET_STREAM on abandoned tunnel"
   );
-  assert_eq!(s.reset_tombstone_count(), 0);
 }
 
 #[test]
@@ -12578,8 +12506,8 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   // When a General client's upload is still open (or has queued upload DATA/FIN) and the
   // server resets the response stream with `H3_REQUEST_REJECTED` (e.g. during GOAWAY
   // when a required abort displaced `STOP_SENDING`), the client must purge queued upload
-  // DATA and emit `RESET_STREAM(H3_REQUEST_CANCELLED)` without `STOP_SENDING` (zero
-  // tombstones) so the upload terminates cleanly without blocking sibling streams.
+  // DATA and emit `RESET_STREAM(H3_REQUEST_CANCELLED)` without `STOP_SENDING` so the
+  // upload terminates cleanly without blocking sibling streams.
   let s0 = StreamId::new(0);
   let s4 = StreamId::new(4);
 
@@ -12595,7 +12523,6 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   c.handle_stream_reset(s4, H3Error::RequestRejected.code());
   assert!(c.stream_is_gone(s4));
   assert!(!c.stream_is_gone(s0));
-  assert_eq!(c.reset_tombstone_count(), 0);
   assert_eq!(
     c.open_request(s4, &GET_REQUEST[..]),
     Err(Error::Protocol(H3Error::StreamCreation)),
@@ -12622,7 +12549,6 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   assert_eq!(drain_transmits(&mut c), 2);
   c.handle_stream_reset(s4, H3Error::RequestRejected.code());
   assert!(c.stream_is_gone(s4));
-  assert_eq!(c.reset_tombstone_count(), 0);
   assert!(
     c.poll_transmit().is_none(),
     "already-flushed FIN needs no extra RESET_STREAM"
@@ -12646,7 +12572,6 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     })
   );
   assert!(c.poll_transmit().is_none());
-  assert_eq!(c.reset_tombstone_count(), 0);
 
   // Case 4: GOAWAY burst rejecting more than `RESET_CAP` concurrent uploads before
   // `poll_transmit` must neither fail the connection nor strand the overflow uploads,
@@ -12729,7 +12654,6 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     assert!(c.stream_is_gone(id), "stream {} retired", id.get());
   }
   assert!(!c.stream_is_gone(s0));
-  assert_eq!(c.reset_tombstone_count(), 0);
   assert!(!c.is_failed());
 
   // Case 5: zero-byte FIN polled and completed via `consume_transmit(0)` before a peer
@@ -12747,7 +12671,6 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
   c.consume_transmit(0);
   c.handle_stream_reset(s4, H3Error::RequestRejected.code());
   assert!(c.stream_is_gone(s4));
-  assert_eq!(c.reset_tombstone_count(), 0);
   assert!(
     c.poll_transmit().is_none(),
     "explicitly completed held FIN must not schedule RESET_STREAM"
@@ -12777,7 +12700,6 @@ fn general_client_peer_reset_purges_upload_and_resets_unfinished_send_half() {
     })
   );
   assert!(c.poll_transmit().is_none());
-  assert_eq!(c.reset_tombstone_count(), 0);
 
   // Case 6: callback-order invariance for 4 peer cancellations + 1 application
   // `reset_stream`, plus strict FIFO & 1:1 fair alternation so steady new arrivals
@@ -12921,7 +12843,6 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     s.stream_is_gone(s0),
     "Closed response retires on H3_NO_ERROR"
   );
-  assert_eq!(s.reset_tombstone_count(), 0);
   {
     let t = s.poll_transmit().expect("remaining response DATA");
     assert_eq!(t.kind(), StreamKind::Existing(s0));
@@ -12956,7 +12877,6 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     .expect("response body still allowed");
   s.finish(s0).expect("finish allowed and retires stream");
   assert!(s.stream_is_gone(s0));
-  assert_eq!(s.reset_tombstone_count(), 0);
   {
     let t = s.poll_transmit().expect("tail DATA");
     assert_eq!(t.kind(), StreamKind::Existing(s0));
@@ -12996,7 +12916,6 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   s.handle_stream_reset(s4, H3Error::RequestCancelled.code());
   assert!(s.stream_is_gone(s4));
   assert!(!s.stream_is_gone(s0));
-  assert_eq!(s.reset_tombstone_count(), 0);
   assert_eq!(
     s.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
@@ -13044,7 +12963,6 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     );
   }
   assert!(!s.is_failed());
-  assert_eq!(s.reset_tombstone_count(), 0);
   let mut resets = Vec::new();
   let mut sibling_seen = false;
   while let Some(t) = s.poll_transmit() {
@@ -13060,7 +12978,6 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
   resets.sort_by_key(|id| id.get());
   assert_eq!(resets, aborted);
   assert!(sibling_seen);
-  assert_eq!(s.reset_tombstone_count(), 0);
   assert!(!s.is_failed());
 
   // Case E: reserved/GREASE, unknown, server-only (including unsolicited
@@ -13105,7 +13022,6 @@ fn general_server_peer_reset_preserves_early_response_and_cancels_abandoned_resp
     s.consume_transmit(2);
     s.handle_stream_reset(s0, code);
     assert!(s.stream_is_gone(s0));
-    assert_eq!(s.reset_tombstone_count(), 0);
     {
       let t = s.poll_transmit().expect("remaining response DATA");
       assert_eq!(t.kind(), StreamKind::Existing(s0));
@@ -13366,7 +13282,6 @@ fn required_resets_and_peer_cancels_do_not_starve_goaway_or_sibling_data() {
     "remaining peer cancellations drain in FIFO order ahead of best-effort rejection"
   );
   assert!(!s.is_failed());
-  assert_eq!(s.reset_tombstone_count(), 1);
 }
 
 #[test]
@@ -13374,8 +13289,8 @@ fn general_client_incomplete_response_fin_emits_message_error() {
   // RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` (0x010d) for servers: a General
   // client whose server closes the response stream before any final response HEADERS
   // (either before any HEADERS or after only an unpolled interim 1xx) must reset the
-  // stream with `H3_MESSAGE_ERROR` (0x010e) while leaving the connection live and
-  // creating no tombstones. A General server still resets incomplete requests with
+  // stream with `H3_MESSAGE_ERROR` (0x010e) while leaving the connection live. A General
+  // server still resets incomplete requests with
   // `H3_REQUEST_INCOMPLETE`.
   let mut scratch = std::vec![0u8; 512];
   let s0 = StreamId::new(0);
@@ -13387,7 +13302,6 @@ fn general_client_incomplete_response_fin_emits_message_error() {
   c.handle_stream_fin(s0);
   assert!(!c.is_failed());
   assert_eq!(c.poll_event(), None);
-  assert_eq!(c.reset_tombstone_count(), 0);
   assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
@@ -13411,7 +13325,6 @@ fn general_client_incomplete_response_fin_emits_message_error() {
   c.handle_stream_fin(s0);
   assert!(!c.is_failed());
   assert_eq!(c.poll_event(), None);
-  assert_eq!(c.reset_tombstone_count(), 0);
   assert_eq!(
     c.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
@@ -13428,7 +13341,6 @@ fn general_client_incomplete_response_fin_emits_message_error() {
   s.handle_stream_fin(s0);
   assert!(!s.is_failed());
   assert_eq!(s.poll_event(), None);
-  assert_eq!(s.reset_tombstone_count(), 0);
   assert_eq!(
     s.poll_transmit().map(|t| t.kind()),
     Some(StreamKind::ResetStream {
@@ -13523,7 +13435,6 @@ fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
     c.handle_stream_reset(s4, H3Error::RequestRejected.code());
     assert!(c.stream_is_gone(s4));
     assert!(!c.stream_is_gone(s0));
-    assert_eq!(c.reset_tombstone_count(), 0);
     assert!(!c.is_failed());
     assert_eq!(
       c.poll_transmit().map(|t| t.kind()),
@@ -13559,134 +13470,337 @@ fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
   assert!(c.poll_transmit().is_none());
 }
 
+// ── #105: an id with no request entry is routed by its QUIC type ──────────────────────
+//
+// Registration admits only client-initiated bidirectional ids, so every stored id is a
+// request stream. An id with no entry is routed by its type (RFC 9000 §2.1): a
+// unidirectional id is the inbound-uni table's; a bidirectional id is a spent request
+// stream, absorbed; and a server-initiated bidirectional id on a client is a
+// stream-creation error (RFC 9114 §6.1).
+
+/// A comparable snapshot of the inbound-uni table: each slot's stream id, its classified
+/// role (`None` while its type varint is still pending), and the pending varint bytes.
+fn uni_snapshot(
+  s: &StaticConnection<Server, General>,
+) -> Vec<Option<(u64, Option<UniRole>, Vec<u8>)>> {
+  s.uni
+    .iter()
+    .map(|slot| {
+      slot.entry.map(|e| match e.state {
+        UniState::Pending { buf, len } => (e.id.get(), None, buf[..len].to_vec()),
+        UniState::Classified(role) => (e.id.get(), Some(role), Vec::new()),
+      })
+    })
+    .collect()
+}
+
 #[test]
-fn handle_stream_stopped_clears_tombstones_across_all_local_cancel_paths() {
-  // When a driver acts on `StreamKind::StopSending` (e.g. Quinn `RecvStream::stop`) and
-  // discards buffered inbound callbacks without expecting a peer FIN/RESET, calling
-  // `handle_stream_stopped(id)` must clear the stream's reset tombstone across explicit
-  // `reset_stream`, deferred carrier errors, and GOAWAY rejections, while late bytes
-  // delivered *before* `handle_stream_stopped` are still absorbed and live/critical
-  // streams are untouched.
-  let mut scratch = std::vec![0u8; 512];
-  let malformed_req = request_headers_frame(&[(":status", "200")][..]);
-  let control_lookalike = &[0x00u8, 0x04, 0x00];
-
-  // Path A: 8 sequential explicit `reset_stream` cancellations reuse tombstone capacity.
-  let mut s = general_server_handshaking_with_peer_settings();
-  for i in 0..8u64 {
-    let id = StreamId::new(i * 4);
-    s.provide_stream(StreamRole::Request, id);
-    s.reset_stream(id, H3Error::ExcessiveLoad.code());
-    assert_eq!(s.reset_tombstone_count(), 1);
-    assert_eq!(
-      s.poll_transmit().map(|t| t.kind()),
-      Some(StreamKind::ResetStream {
-        id,
-        code: H3Error::ExcessiveLoad.code()
-      })
-    );
-    assert_eq!(
-      s.poll_transmit().map(|t| t.kind()),
-      Some(StreamKind::StopSending {
-        id,
-        code: H3Error::ExcessiveLoad.code()
-      })
-    );
-    assert!(s.poll_transmit().is_none());
-    // Late bytes BEFORE `handle_stream_stopped` are still absorbed by the tombstone.
-    {
-      let mut frames = s
-        .handle_stream(id, control_lookalike, &mut scratch)
-        .expect("tombstone absorbs late bytes");
-      assert!(frames.next().expect("empty").is_none());
-    }
-    assert!(!s.is_failed());
-    s.handle_stream_stopped(id);
-    assert_eq!(s.reset_tombstone_count(), 0);
-    // Idempotent second call.
-    s.handle_stream_stopped(id);
-    assert!(!s.is_failed());
-  }
-
-  // Path B1: deferred carrier error, polled first, late bytes absorbed, then stopped.
-  let s_def1 = StreamId::new(100);
-  s.provide_stream(StreamRole::Request, s_def1);
-  {
-    let _frames = s
-      .handle_stream(s_def1, &malformed_req, &mut scratch)
-      .expect("iterator");
-  }
+fn spent_request_ids_leave_the_uni_table_and_critical_streams_unchanged() {
+  // T4 (heap tier): bytes on spent client-initiated bidirectional ids — reset ones and
+  // never-provided ones — whatever their first byte (`0x00` the control type, `0x01` push,
+  // `0x21` GREASE, `0x40` the first byte of a two-byte varint), never reach the
+  // inbound-uni table, and the peer's control stream, SETTINGS and QPACK streams carry on
+  // exactly as before. (The bare-tier twin proves the same by behaviour, in `tiers.rs`.)
+  let mut s = Connection::<Server, General>::new();
+  start_and_open_setup(&mut s, 7);
   assert_eq!(
-    s.poll_transmit().map(|t| t.kind()),
-    Some(StreamKind::ResetStream {
-      id: s_def1,
-      code: H3Error::MessageError.code()
-    })
+    feed_control(&mut s, &peer_control_settings(&[0x08, 0x01])),
+    Ok(())
   );
-  assert_eq!(
-    s.poll_transmit().map(|t| t.kind()),
-    Some(StreamKind::StopSending {
-      id: s_def1,
-      code: H3Error::MessageError.code()
-    })
-  );
-  assert_eq!(s.reset_tombstone_count(), 1);
-  {
+  let mut sc = std::vec![0u8; 512];
+  // The peer's QPACK encoder (type 0x02) and decoder (type 0x03) streams.
+  for (id, ty) in [(6u64, 0x02u8), (10, 0x03)] {
+    let stream_type = [ty];
     let mut frames = s
-      .handle_stream(s_def1, control_lookalike, &mut scratch)
-      .expect("tombstone absorbs late bytes");
-    assert!(frames.next().expect("empty").is_none());
+      .handle_stream(StreamId::new(id), &stream_type, &mut sc)
+      .expect("QPACK stream classified");
+    assert!(frames.next().expect("no frames").is_none());
   }
-  s.handle_stream_stopped(s_def1);
-  assert_eq!(s.reset_tombstone_count(), 0);
-
-  // Path B2: deferred carrier error, `handle_stream_stopped` BEFORE polling transmits ->
-  // suppresses `StopSending` while preserving `ResetStream(MessageError)` and leaving no
-  // tombstone.
-  let s_def2 = StreamId::new(104);
-  s.provide_stream(StreamRole::Request, s_def2);
-  {
-    let _frames = s
-      .handle_stream(s_def2, &malformed_req, &mut scratch)
-      .expect("iterator");
+  let before = uni_snapshot(&s);
+  // Spent ids: even ones reset by us, odd multiples of 4 never provided.
+  for n in 0..8u64 {
+    let id = StreamId::new(4 * n);
+    if n % 2 == 0 {
+      s.provide_stream(StreamRole::Request, id);
+      s.reset_stream(id, H3Error::RequestCancelled.code());
+      drain_transmits(&mut s);
+    }
+    for first in [0x00u8, 0x01, 0x21, 0x40] {
+      let late = [first, 0x04, 0x00];
+      let mut frames = s
+        .handle_stream(id, &late, &mut sc)
+        .expect("bytes on a spent request id are absorbed");
+      assert!(
+        matches!(frames.next(), Ok(None)),
+        "no frame on spent id {}",
+        id.get()
+      );
+    }
   }
-  s.handle_stream_stopped(s_def2);
-  assert_eq!(s.reset_tombstone_count(), 0);
-  assert_eq!(
-    s.poll_transmit().map(|t| t.kind()),
-    Some(StreamKind::ResetStream {
-      id: s_def2,
-      code: H3Error::MessageError.code()
-    })
-  );
+  assert!(!s.is_failed());
+  assert_eq!(s.poll_event(), None);
   assert!(
     s.poll_transmit().is_none(),
-    "StopSending suppressed once driver already reported local disposal"
+    "absorbed bytes enqueue nothing"
   );
+  assert!(
+    uni_snapshot(&s) == before,
+    "the inbound-uni table is unchanged"
+  );
+  assert!(
+    s.peer_settings()
+      .is_some_and(|settings| settings.enable_connect_protocol()),
+    "the peer's SETTINGS are unchanged"
+  );
+  // The control stream still takes the peer's frames: a client GOAWAY (push ID 0).
+  assert_eq!(feed_control(&mut s, &goaway_frame(0)), Ok(()));
+  assert_eq!(s.peer_goaway(), Some(0));
+  // The QPACK streams keep their roles: Set Dynamic Table Capacity(0) on the encoder
+  // stream and Stream Cancellation(4) on the decoder stream are both accepted.
+  for (id, instruction) in [(6u64, 0x20u8), (10, 0x44)] {
+    let instruction = [instruction];
+    let mut frames = s
+      .handle_stream(StreamId::new(id), &instruction, &mut sc)
+      .expect("QPACK instruction accepted");
+    assert!(frames.next().expect("no frames").is_none());
+  }
+  assert!(!s.is_failed());
+}
 
-  // Path C: GOAWAY rejection — `handle_stream_stopped` clears pending `StopSending`
-  // while keeping `ResetStream(RequestRejected)`.
-  assert_eq!(s.goaway(), Ok(Some(108)));
-  let late = StreamId::new(108);
-  s.provide_stream(StreamRole::Request, late);
-  s.handle_stream_stopped(late);
-  assert_eq!(
-    s.poll_transmit().map(|t| t.kind()),
-    Some(StreamKind::ResetStream {
-      id: late,
-      code: H3Error::RequestRejected.code()
-    })
-  );
+/// T5 on one mode: a server-initiated bidirectional id on a client, through each inbound
+/// entrance on a fresh connection (the first failure makes every later entrance a no-op),
+/// and the same id on a server.
+fn server_initiated_bidi_on_each_entrance<Mo: Mode>() {
+  let id = StreamId::new(1);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut sc = std::vec![0u8; 512];
+  for entrance in ["bytes", "FIN", "RESET_STREAM"] {
+    let mut c = Connection::<Client, Mo>::new();
+    c.start().expect("client start");
+    drain_transmits(&mut c);
+    match entrance {
+      "bytes" => assert_eq!(
+        c.handle_stream(id, &get, &mut sc).err(),
+        Some(H3Error::StreamCreation),
+        "client handle_stream"
+      ),
+      "FIN" => c.handle_stream_fin(id),
+      _ => c.handle_stream_reset(id, H3Error::RequestCancelled.code()),
+    }
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::StreamCreation)),
+      "client {entrance} (tunnel={})",
+      Mo::IS_TUNNEL
+    );
+    assert!(c.is_failed());
+
+    let mut s = Connection::<Server, Mo>::new();
+    s.start().expect("server start");
+    drain_transmits(&mut s);
+    match entrance {
+      "bytes" => {
+        let mut frames = s
+          .handle_stream(id, &get, &mut sc)
+          .expect("a server absorbs a server-initiated bidirectional id");
+        assert!(matches!(frames.next(), Ok(None)));
+      }
+      "FIN" => s.handle_stream_fin(id),
+      _ => s.handle_stream_reset(id, H3Error::RequestCancelled.code()),
+    }
+    assert_eq!(
+      s.poll_event(),
+      None,
+      "server {entrance} (tunnel={})",
+      Mo::IS_TUNNEL
+    );
+    assert!(!s.is_failed());
+    assert!(s.poll_transmit().is_none());
+  }
+}
+
+#[test]
+fn server_initiated_bidi_stream_fails_a_client_and_is_absorbed_by_a_server() {
+  // T5: RFC 9114 §6.1 makes a server-initiated bidirectional stream a connection error of
+  // type H3_STREAM_CREATION_ERROR on a client, on whichever entrance it arrives: bytes,
+  // FIN, or a lone RESET_STREAM, which is a receipt of the stream too (RFC 9000 §3.2).
+  // `handle_stream` returns the error and every entrance raises the terminal event, in
+  // both modes. A server opens no bidirectional stream, so to it the id is spent.
+  server_initiated_bidi_on_each_entrance::<Tunnel>();
+  server_initiated_bidi_on_each_entrance::<General>();
+}
+
+#[test]
+fn locally_reset_tunnel_absorbs_late_bytes_fin_and_reset_without_an_event() {
+  // T7: once the CONNECT tunnel's stream is reset locally it is a spent request id like
+  // any other — its late bytes, its FIN and its RESET_STREAM produce no event, no error
+  // and no transmit, on either role.
+  let tunnel = StreamId::new(0);
+  let late = data_frame(b"late");
+  let mut sc = std::vec![0u8; 512];
+
+  let mut c = client_open_at_tunnel_boundary(tunnel);
+  c.reset_stream(tunnel, H3Error::RequestCancelled.code());
+  drain_transmits(&mut c);
+  {
+    let mut frames = c
+      .handle_stream(tunnel, &late, &mut sc)
+      .expect("late bytes on the reset tunnel are absorbed");
+    assert!(matches!(frames.next(), Ok(None)));
+  }
+  assert_eq!(c.poll_event(), None, "client: late bytes");
+  c.handle_stream_fin(tunnel);
+  assert_eq!(c.poll_event(), None, "client: FIN");
+  c.handle_stream_reset(tunnel, H3Error::RequestCancelled.code());
+  assert_eq!(c.poll_event(), None, "client: RESET_STREAM");
+  assert!(!c.is_failed());
+  assert!(c.poll_transmit().is_none());
+
+  let mut s = server_ready_to_accept();
+  s.accept_with(&RESPONSE[..]).expect("accept_with");
+  assert_eq!(s.poll_event(), Some(Event::Established));
+  s.reset_stream(tunnel, H3Error::RequestCancelled.code());
+  drain_transmits(&mut s);
+  {
+    let mut frames = s
+      .handle_stream(tunnel, &late, &mut sc)
+      .expect("late bytes on the reset tunnel are absorbed");
+    assert!(matches!(frames.next(), Ok(None)));
+  }
+  assert_eq!(s.poll_event(), None, "server: late bytes");
+  s.handle_stream_fin(tunnel);
+  assert_eq!(s.poll_event(), None, "server: FIN");
+  s.handle_stream_reset(tunnel, H3Error::RequestCancelled.code());
+  assert_eq!(s.poll_event(), None, "server: RESET_STREAM");
+  assert!(!s.is_failed());
   assert!(s.poll_transmit().is_none());
+}
 
-  // Path D: live request stream and critical uni stream are untouched by stray
-  // `handle_stream_stopped` calls.
-  let live = StreamId::new(40);
-  let mut s2 = general_server_handshaking_with_peer_settings();
-  s2.provide_stream(StreamRole::Request, live);
-  s2.handle_stream_stopped(live);
-  s2.handle_stream_stopped(StreamId::new(2)); // peer control stream
-  assert!(!s2.is_failed());
-  assert!(!s2.stream_is_gone(live));
-  assert_eq!(s2.poll_event(), None);
+/// T8 on one mode: see [`never_provided_request_id_is_spent_on_a_server`].
+fn never_provided_request_id_on<Mo: Mode>() {
+  let id = StreamId::new(4);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut s = Connection::<Server, Mo>::new();
+  start_and_open_setup(&mut s, 7);
+  assert_eq!(feed_control(&mut s, &peer_control_settings(&[])), Ok(()));
+  let mut sc = std::vec![0u8; 512];
+  {
+    let mut frames = s
+      .handle_stream(id, &get, &mut sc)
+      .expect("a request's bytes before its provide_stream are absorbed");
+    assert!(matches!(frames.next(), Ok(None)));
+  }
+  s.handle_stream_fin(id);
+  s.handle_stream_reset(id, H3Error::RequestCancelled.code());
+  assert_eq!(s.poll_event(), None, "tunnel={}", Mo::IS_TUNNEL);
+  assert!(s.poll_transmit().is_none(), "tunnel={}", Mo::IS_TUNNEL);
+  assert!(!s.is_failed());
+}
+
+#[test]
+fn never_provided_request_id_is_spent_on_a_server() {
+  // T8: a server's bytes, FIN and RESET_STREAM on a client-initiated bidirectional id its
+  // driver never provided produce no event and no transmit. A request's bytes must follow
+  // its `provide_stream`; bytes delivered earlier are absorbed (its HEADERS type byte,
+  // 0x01, used to be read as a push stream and fail the connection).
+  never_provided_request_id_on::<Tunnel>();
+  never_provided_request_id_on::<General>();
+}
+
+#[test]
+fn reset_channel_takes_four_required_aborts_and_fails_on_the_fifth() {
+  // T9, R7's boundary: a required abort holds a slot of the reset channel (`RESET_CAP`,
+  // 4) until the driver's own `poll_transmit` drains it — never until a peer or driver
+  // callback. Three undrained plus one fits; four undrained plus one fails the connection
+  // with H3_EXCESSIVE_LOAD. Both recording paths: the explicit `reset_stream` and the
+  // `Frames` carrier's deferred reset.
+  let bad = request_headers_frame(&[(":status", "200")][..]);
+  let mut sc = std::vec![0u8; 512];
+  for carrier in [false, true] {
+    for undrained in [3u64, 4] {
+      let mut s = general_server_handshaking_with_peer_settings();
+      for n in 1..=undrained {
+        let id = StreamId::new(4 * n);
+        s.provide_stream(StreamRole::Request, id);
+        s.reset_stream(id, H3Error::RequestCancelled.code());
+      }
+      assert!(!s.is_failed(), "{undrained} undrained aborts fit");
+      let last = StreamId::new(4 * (undrained + 1));
+      s.provide_stream(StreamRole::Request, last);
+      if carrier {
+        let mut frames = s.handle_stream(last, &bad, &mut sc).expect("iterator");
+        assert_eq!(frames.next().err(), Some(H3Error::MessageError));
+      } else {
+        s.reset_stream(last, H3Error::RequestCancelled.code());
+      }
+      if undrained == 3 {
+        assert!(!s.is_failed(), "3 + 1 fits (carrier={carrier})");
+        assert_eq!(s.poll_event(), None);
+        let mut resets = 0usize;
+        while let Some(t) = s.poll_transmit() {
+          if t.kind().is_reset_stream() {
+            resets += 1;
+          }
+        }
+        assert_eq!(resets, 4, "all four aborts drain (carrier={carrier})");
+      } else {
+        assert!(s.is_failed(), "4 + 1 fails (carrier={carrier})");
+        assert_eq!(
+          s.poll_event(),
+          Some(Event::ConnError(H3Error::ExcessiveLoad)),
+          "carrier={carrier}"
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn request_registration_admits_only_client_initiated_bidi_ids() {
+  // T10: registration admits only client-initiated bidirectional ids (RFC 9114 §6.1), so
+  // every stored id is a request stream. `provide_stream(Request, ..)` with any other id
+  // fails the connection with H3_STREAM_CREATION_ERROR and registers nothing;
+  // `open_request` refuses one with `StreamCreation` and touches no state.
+  for id in [1u64, 2, 3] {
+    let id = StreamId::new(id);
+    let mut s = Connection::<Server, General>::new();
+    s.provide_stream(StreamRole::Request, id);
+    assert!(
+      s.is_failed(),
+      "server provide_stream(Request, {})",
+      id.get()
+    );
+    assert_eq!(
+      s.poll_event(),
+      Some(Event::ConnError(H3Error::StreamCreation))
+    );
+    assert!(s.streams.get(id).is_none(), "nothing registered");
+    let mut c = Connection::<Client>::new();
+    c.provide_stream(StreamRole::Request, id);
+    assert!(
+      c.is_failed(),
+      "client provide_stream(Request, {})",
+      id.get()
+    );
+    assert_eq!(
+      c.poll_event(),
+      Some(Event::ConnError(H3Error::StreamCreation))
+    );
+    assert_eq!(c.tunnel_id, None, "no tunnel recorded");
+  }
+  for id in [1u64, 2, 3] {
+    let mut c = general_client_after_peer_settings();
+    assert_eq!(
+      c.open_request(StreamId::new(id), &GET_REQUEST[..]),
+      Err(Error::Protocol(H3Error::StreamCreation)),
+      "open_request({id})"
+    );
+    assert!(!c.is_failed());
+    assert_eq!(c.poll_event(), None);
+    assert!(c.poll_transmit().is_none(), "no HEADERS enqueued");
+    assert_eq!(c.streams.len(), 0, "nothing registered");
+    // The slot and the seed buffer are untouched: a request id still opens.
+    c.open_request(StreamId::new(0), &GET_REQUEST[..])
+      .expect("a client-initiated bidirectional id opens");
+  }
 }

@@ -2,12 +2,20 @@
 
 use derive_more::{Display, IsVariant, TryUnwrap, Unwrap};
 
-/// The driver's opaque identifier for a QUIC stream (the core never mints these).
+/// The QUIC stream ID of a stream (RFC 9000 §2.1), as the driver's QUIC stack assigned
+/// it; the core never mints these.
+///
+/// It is not opaque: the core reads its two low bits, the initiator (`0x01`) and the
+/// direction (`0x02`). A request stream must be client-initiated bidirectional (both
+/// bits clear, RFC 9114 §6.1), and an inbound id with no request entry is routed by its
+/// type — a unidirectional id is a new or tracked uni stream, a bidirectional one a
+/// spent request stream, and a server-initiated bidirectional one on a client a
+/// stream-creation error.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct StreamId(u64);
 
 impl StreamId {
-  /// Wraps a driver-assigned stream id.
+  /// Wraps the QUIC stream ID the driver's QUIC stack assigned.
   #[inline(always)]
   pub const fn new(id: u64) -> Self {
     Self(id)
@@ -119,10 +127,8 @@ pub enum StreamKind {
   /// peer's sending half is still open (RFC 9114 §4.1.1) — including requests rejected
   /// after our GOAWAY with [`H3Error`](crate::error::H3Error)`::RequestRejected`,
   /// capacity cancellations, deferred stream-error resets, and explicit
-  /// `Connection::reset_stream` calls. Once the driver has applied `stop_sending` and
-  /// drained or discarded any buffered inbound bytes for `id`, it should call
-  /// `Connection::handle_stream_stopped` so any reset tombstone for `id` is released
-  /// without waiting for a peer `FIN` or `RESET_STREAM`.
+  /// `Connection::reset_stream` calls. Bytes the peer sent before it saw the stop may
+  /// still arrive on `id`; `Connection::handle_stream` absorbs them.
   // Struct-like, so skipped by `Unwrap` / `TryUnwrap` for the reason `ResetStream` is.
   #[unwrap(ignore)]
   #[try_unwrap(ignore)]

@@ -105,4 +105,58 @@ fuzz_target!(|data: &[u8]| {
   server.provide_stream(StreamRole::Request, StreamId::new(4));
   while server.poll_transmit().is_some() {}
   while server.poll_event().is_some() {}
+
+  // ── 5) A request id with no entry absorbs whatever bytes arrive on it. ───────────
+  // An id with no request entry is routed by its QUIC type, so bytes on a
+  // client-initiated bidirectional id the store does not hold — never provided, or
+  // already reset — produce no frame, no event and no transmit, on either role.
+  let mut server = Connection::<Server, General>::new();
+  let _ = server.start();
+  if let Ok(mut frames) = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  let reset = StreamId::new(0);
+  server.provide_stream(StreamRole::Request, reset);
+  server.reset_stream(reset, 0x010c);
+  while server.poll_transmit().is_some() {}
+  while server.poll_event().is_some() {}
+  for id in [reset, StreamId::new(4)] {
+    match server.handle_stream(id, data, &mut scratch) {
+      Ok(mut frames) => assert!(
+        matches!(frames.next(), Ok(None)),
+        "server: bytes on a spent request id yielded a frame or an error"
+      ),
+      Err(e) => panic!("server: bytes on a spent request id failed the connection: {e:?}"),
+    }
+    assert!(
+      server.poll_event().is_none(),
+      "server: bytes on a spent request id raised an event"
+    );
+    assert!(
+      server.poll_transmit().is_none(),
+      "server: bytes on a spent request id queued a transmit"
+    );
+  }
+  let mut client = Connection::<Client, General>::new();
+  let _ = client.start();
+  if let Ok(mut frames) = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch) {
+    while let Ok(Some(_)) = frames.next() {}
+  }
+  while client.poll_transmit().is_some() {}
+  while client.poll_event().is_some() {}
+  match client.handle_stream(StreamId::new(4), data, &mut scratch) {
+    Ok(mut frames) => assert!(
+      matches!(frames.next(), Ok(None)),
+      "client: bytes on an unopened request id yielded a frame or an error"
+    ),
+    Err(e) => panic!("client: bytes on an unopened request id failed the connection: {e:?}"),
+  }
+  assert!(
+    client.poll_event().is_none(),
+    "client: bytes on an unopened request id raised an event"
+  );
+  assert!(
+    client.poll_transmit().is_none(),
+    "client: bytes on an unopened request id queued a transmit"
+  );
 });

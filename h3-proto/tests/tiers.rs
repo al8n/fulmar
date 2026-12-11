@@ -747,7 +747,7 @@ fn bare_tier_goaway_rejections_never_fail_the_connection() {
 /// 5. continuous best-effort rejections do not starve accepted response DATA.
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
 #[test]
-fn bare_tier_goaway_round2_scheduling_and_cleanup() {
+fn bare_tier_goaway_scheduling_and_cleanup() {
   // ── 1) Bare client: zero-progress polled OpenRequest withdrawn on GOAWAY ────
   {
     let mut request_headers = [0u8; HDR_CAP];
@@ -2641,9 +2641,9 @@ enum Close {
 }
 
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-const T3_KILLS: [Kill; 4] = [Kill::Explicit, Kill::Carrier, Kill::Goaway, Kill::Capacity];
+const ORDER_KILLS: [Kill; 4] = [Kill::Explicit, Kill::Carrier, Kill::Goaway, Kill::Capacity];
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-const T3_KILLS: [Kill; 3] = [Kill::Explicit, Kill::Carrier, Kill::Goaway];
+const ORDER_KILLS: [Kill; 3] = [Kill::Explicit, Kill::Carrier, Kill::Goaway];
 
 /// The size of `spent_ids_in_every_order_never_fail_and_reset_once`: every pair of
 /// kills and of closes, every order of the two streams' three steps that keeps each
@@ -2652,9 +2652,9 @@ const T3_KILLS: [Kill; 3] = [Kill::Explicit, Kill::Carrier, Kill::Goaway];
 /// a capacity rejection with an accepted stream keep only the 10 orders where the
 /// rejection comes first: (12 × 20 + 4 × 10) × 2² × 2 = 2240.
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
-const T3_RUNS: u32 = 2240;
+const ORDER_RUNS: u32 = 2240;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
-const T3_RUNS: u32 = 1440;
+const ORDER_RUNS: u32 = 1440;
 
 /// The code the explicit kills of `spent_ids_in_every_order_never_fail_and_reset_once`
 /// reset with.
@@ -2671,7 +2671,7 @@ const PEER_CODE: u64 = h3_proto::H3Error::RequestCancelled.code();
 /// the last one's code. And the signals that broke a rule: a `STOP_SENDING` after the
 /// stream's peer half had closed, or a signal for any other stream.
 #[derive(Default)]
-struct T3Seen {
+struct OrderSeen {
   resets: [u32; 3],
   codes: [u64; 3],
   stop_after_close: u32,
@@ -2681,11 +2681,11 @@ struct T3Seen {
 /// Polls every queued transmit, tallying the abort signals of
 /// `spent_ids_in_every_order_never_fail_and_reset_once` into `seen`. `streams` are A, B
 /// and Z; `closed[i]` says whether `streams[i]`'s peer half has closed.
-fn t3_drain(
+fn order_drain(
   server: &mut BorrowedConnection<'_, '_, '_, '_, '_, h3_proto::Server, h3_proto::General>,
   streams: [StreamId; 3],
   closed: [bool; 3],
-  seen: &mut T3Seen,
+  seen: &mut OrderSeen,
 ) {
   while let Some(t) = server.poll_transmit() {
     match t.kind() {
@@ -2709,7 +2709,7 @@ fn t3_drain(
 }
 
 /// Kills stream `id` the `kill` way; returns the code its `RESET_STREAM` must carry.
-fn t3_kill(
+fn order_kill(
   server: &mut BorrowedConnection<'_, '_, '_, '_, '_, h3_proto::Server, h3_proto::General>,
   kill: Kill,
   id: StreamId,
@@ -2745,7 +2745,7 @@ fn t3_kill(
 /// step order `mask`. On the bare tier a capacity rejection must come before its partner's
 /// kill when the partner is an accepted stream: that kill frees a store slot, which would
 /// let the rejected request in.
-fn t3_order_possible(kills: [Kill; 2], mask: u8) -> bool {
+fn order_possible(kills: [Kill; 2], mask: u8) -> bool {
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   {
     let accepted = |k: Kill| matches!(k, Kill::Explicit | Kill::Carrier);
@@ -2769,7 +2769,7 @@ fn t3_order_possible(kills: [Kill; 2], mask: u8) -> bool {
 /// bytes, then the peer's close. `eager` drains every transmit after each step; otherwise
 /// only at the end, when the reset channel holds up to three required aborts (Z's, and
 /// A's and B's).
-fn t3_run(kills: [Kill; 2], closes: [Close; 2], mask: u8, eager: bool) {
+fn order_run(kills: [Kill; 2], closes: [Close; 2], mask: u8, eager: bool) {
   let case = format!("kills={kills:?} closes={closes:?} mask={mask:06b} eager={eager}");
   general_connection!(server, h3_proto::Server);
   server.start().expect("start");
@@ -2824,12 +2824,12 @@ fn t3_run(kills: [Kill; 2], closes: [Close; 2], mask: u8, eager: bool) {
   let mut expected = [0u64, 0, Z_CODE];
   let mut closed = [false; 3];
   let mut steps = [0u8; 2];
-  let mut seen = T3Seen::default();
+  let mut seen = OrderSeen::default();
   for pos in 0..6u8 {
     let x = usize::from((mask & (1 << pos)) == 0);
     let id = ids[x];
     match steps[x] {
-      0 => expected[x] = t3_kill(&mut server, kills[x], id, &mut scratch),
+      0 => expected[x] = order_kill(&mut server, kills[x], id, &mut scratch),
       1 => {
         let mut frames = server
           .handle_stream(id, LATE_DATA, &mut scratch)
@@ -2849,10 +2849,10 @@ fn t3_run(kills: [Kill; 2], closes: [Close; 2], mask: u8, eager: bool) {
     }
     steps[x] += 1;
     if eager {
-      t3_drain(&mut server, streams, closed, &mut seen);
+      order_drain(&mut server, streams, closed, &mut seen);
     }
   }
-  t3_drain(&mut server, streams, closed, &mut seen);
+  order_drain(&mut server, streams, closed, &mut seen);
   assert_eq!(server.poll_event(), None, "no connection error: {case}");
   assert_eq!(
     seen.resets,
@@ -2870,31 +2870,31 @@ fn t3_run(kills: [Kill; 2], closes: [Close; 2], mask: u8, eager: bool) {
 #[test]
 fn spent_ids_in_every_order_never_fail_and_reset_once() {
   // Spent-id sequences in every order of a small set. Two request streams, A and
-  // B, are each killed one of the `T3_KILLS` ways, then get late bytes, then their peer's
+  // B, are each killed one of the `ORDER_KILLS` ways, then get late bytes, then their peer's
   // FIN or RESET_STREAM. The six steps run in every interleaving that keeps each stream's
   // own order, with the driver draining its transmits after every step or only at the end
   // — when an unrelated required abort, Z, is pending too, so the reset channel holds up
   // to three. Every run: no connection error, exactly one RESET_STREAM per stream with
   // its original code, and STOP_SENDING only while the stream's peer half is open, for a
-  // driver that provides each id once. `T3_RUNS` states the size.
+  // driver that provides each id once. `ORDER_RUNS` states the size.
   let mut runs = 0u32;
-  for ka in T3_KILLS {
-    for kb in T3_KILLS {
+  for ka in ORDER_KILLS {
+    for kb in ORDER_KILLS {
       for ca in [Close::Fin, Close::Reset] {
         for cb in [Close::Fin, Close::Reset] {
           for mask in 0u8..64 {
-            if mask.count_ones() != 3 || !t3_order_possible([ka, kb], mask) {
+            if mask.count_ones() != 3 || !order_possible([ka, kb], mask) {
               continue;
             }
-            t3_run([ka, kb], [ca, cb], mask, false);
-            t3_run([ka, kb], [ca, cb], mask, true);
+            order_run([ka, kb], [ca, cb], mask, false);
+            order_run([ka, kb], [ca, cb], mask, true);
             runs += 2;
           }
         }
       }
     }
   }
-  assert_eq!(runs, T3_RUNS);
+  assert_eq!(runs, ORDER_RUNS);
 }
 
 #[test]

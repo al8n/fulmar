@@ -311,7 +311,7 @@ impl PendingResets {
     }
     // Full, so every slot is live: remove the earliest best-effort entry, compact the
     // remaining entries left, and append the new required entry at the tail so
-    // required-reset FIFO order is preserved (G-5).
+    // required-reset FIFO order is preserved.
     let Some(pos) = self
       .slots
       .iter()

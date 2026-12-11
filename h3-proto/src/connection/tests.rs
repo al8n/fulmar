@@ -4419,10 +4419,10 @@ fn reserved_control_frame_after_settings_is_frame_unexpected() {
 #[test]
 fn goaway_control_frame_after_settings_is_accepted() {
   // GOAWAY (0x07) is a valid control-stream frame after SETTINGS (RFC 9114 §7.2.6).
-  // A client's carries a push ID, so a server takes any value; here push ID 0. (This
-  // test used to feed `[0x07, 0x02, 0xaa, 0xbb]` and expect it skipped; that payload
-  // is a 4-byte varint cut to 2 bytes, an H3_FRAME_ERROR now that GOAWAY is parsed —
-  // see `malformed_goaway_payload_is_frame_error`.)
+  // A client's carries a push ID, so a server takes any value; here push ID 0. (The
+  // payload `[0x07, 0x02, 0xaa, 0xbb]` is not accepted: a 4-byte varint cut to 2 bytes
+  // is an H3_FRAME_ERROR, because GOAWAY is parsed — see
+  // `malformed_goaway_payload_is_frame_error`.)
   assert_eq!(feed_after_settings(&[0x07, 0x01, 0x00]), Ok(()));
 }
 
@@ -9465,10 +9465,9 @@ fn two_request_streams_coexist_in_store() {
 // ── GOAWAY, the receiving side (RFC 9114 §5.2 / §7.2.6) ────────────────────────
 //
 // A peer's GOAWAY is parsed on its control stream, checked, kept as `peer_goaway`
-// and raised as `Event::GoAway`; from then on the client opens no new request.
-// Before this the frame was skipped unread: no identifier was kept, no event was
-// raised, no payload or identifier was ever an error, and a request could still be
-// opened — so every assertion below on those was red.
+// and raised as `Event::GoAway`; from then on the client opens no new request. The
+// frame is never skipped unread: its identifier is kept, an event is raised, and a bad
+// payload or identifier is an error.
 
 /// A plain GET, for opening general request streams.
 const GET_REQUEST: [(&str, &str); 4] = [
@@ -9888,8 +9887,7 @@ fn goaway_on_an_open_tunnel_keeps_it_open_and_close_unchanged() {
 //
 // `goaway()` sends our own GOAWAY on our control stream: a server's carries the
 // stream ID just above every request it accepted and rejects later arrivals at or
-// above it; a client's carries push ID 0 and stops its own new requests. Before this
-// there was no way to send a GOAWAY at all, so every test below was red.
+// above it; a client's carries push ID 0 and stops its own new requests.
 
 /// Starts `c` and drains its setup transmits the way a driver does — opening each
 /// uni stream it asks for and reporting the id it got — numbering them from
@@ -10532,7 +10530,7 @@ fn a_rejected_request_is_aborted_in_both_directions() {
   assert!(s.poll_transmit().is_none());
 }
 
-// ── GOAWAY round-2 scheduling, withdrawal and signal-cleanup tests ──────────────
+// ── GOAWAY scheduling, withdrawal and signal-cleanup tests ──────────────────────
 
 fn transmit_all_bytes(t: &Transmit<'_>) -> Vec<u8> {
   let mut out = Vec::new();
@@ -10567,10 +10565,10 @@ fn server_ready_for_response_data() -> (StaticConnection<Server, General>, Strea
 
 #[test]
 fn goaway_withdraws_a_zero_progress_polled_connect_request() {
-  // Finding 1: after `open_with`, the driver polls `OpenRequest` while QUIC has no
-  // bidi stream credit, reports `consume_transmit(0)` without registering a stream,
-  // and GOAWAY arrives. The unstarted `OpenRequest` must be withdrawn so the next
-  // poll does not tell the driver to open a stream after GOAWAY (RFC 9114 §5.2).
+  // After `open_with`, the driver polls `OpenRequest` while QUIC has no bidi stream
+  // credit, reports `consume_transmit(0)` without registering a stream, and GOAWAY
+  // arrives. The unstarted `OpenRequest` must be withdrawn so the next poll does not
+  // tell the driver to open a stream after GOAWAY (RFC 9114 §5.2).
   let mut c = client_after_peer_settings(&[0x08, 0x01]);
   c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
   {
@@ -10633,7 +10631,7 @@ fn goaway_preserves_a_zero_progress_connect_request_once_stream_is_allocated() {
 
 #[test]
 fn rejection_signal_with_zero_consume_does_not_duplicate_written_data() {
-  // Finding 2: fully write a response DATA frame using implicit acknowledgment, then
+  // Fully write a response DATA frame using implicit acknowledgment, then
   // reject a late request, poll its `ResetStream` and `StopSending`, and report
   // `consume_transmit(0)` for the empty signal. The DATA frame must already have been
   // reclaimed before the rejection signal returned, so it is never re-emitted.
@@ -10731,7 +10729,7 @@ fn rejection_signal_with_zero_consume_does_not_duplicate_written_data() {
 
 #[test]
 fn flow_controlled_response_does_not_delay_goaway() {
-  // Finding 3: an accepted response exhausts its QUIC stream credit (`consume_transmit(0)`),
+  // An accepted response exhausts its QUIC stream credit (`consume_transmit(0)`),
   // keeping its DATA at the head of the byte ring. `goaway()` must still reach the
   // control stream on the next poll, and the blocked DATA resumes afterwards.
   let (mut s, control, accepted) = server_ready_for_response_data();
@@ -10764,8 +10762,9 @@ fn flow_controlled_response_does_not_delay_goaway() {
 
 #[test]
 fn flow_controlled_client_request_does_not_delay_goaway() {
-  // Client-role sibling of Finding 3: a flow-controlled request body on stream 0
-  // cannot delay the client's GOAWAY(0) on its control stream.
+  // Client-role counterpart of `flow_controlled_response_does_not_delay_goaway`: a
+  // flow-controlled request body on stream 0 cannot delay the client's GOAWAY(0) on its
+  // control stream.
   let mut c = Connection::<Client, General>::new();
   let control = start_and_open_setup(&mut c, 2);
   assert_eq!(feed_control(&mut c, &peer_control_settings(&[])), Ok(()));
@@ -10926,7 +10925,7 @@ fn goaway_preserves_settings_order_partial_writes_and_yields_when_stalled() {
 
 #[test]
 fn best_effort_rejections_do_not_starve_goaway_or_accepted_data() {
-  // Finding 4: with GOAWAY and an accepted response queued, a continuous arrival of
+  // With GOAWAY and an accepted response queued, a continuous arrival of
   // late requests (each adding ResetStream + StopSending) must not starve GOAWAY or
   // the accepted response.
   let (mut s, control, accepted) = server_ready_for_response_data();
@@ -10986,7 +10985,7 @@ fn required_reset_retains_priority_over_best_effort_rejections() {
 
 #[test]
 fn peer_reset_or_fin_clears_pending_stop_sending_on_rejected_request() {
-  // Finding 5: once the peer terminates its sending half on a rejected request
+  // Once the peer terminates its sending half on a rejected request
   // (RESET_STREAM or FIN), any pending `STOP_SENDING` is cleared while an unpolled
   // response-side `RESET_STREAM` is retained (RFC 9000 §3.5).
   let (mut s, _control, _accepted) = server_ready_for_response_data();
@@ -12135,9 +12134,9 @@ fn small_scratch_never_hides_huffman_wire_error_in_same_field() {
 
 #[test]
 fn overflowing_qpack_index_after_scratch_exhaustion_fails_the_connection() {
-  // Codex round 24's sequence on a General server. In the first HEADERS section a valid
-  // Huffman value overruns a 1-byte scratch, a local limit, so the scan goes on; then an
-  // indexed field line's static index overflows u64. Read correctly, that is an invalid
+  // On a General server, in the first HEADERS section a valid Huffman value overruns a
+  // 1-byte scratch, a local limit, so the scan goes on; then an indexed field line's
+  // static index overflows u64. Read correctly, that is an invalid
   // static index, a connection error of type QPACK_DECOMPRESSION_FAILED (RFC 9204 §3.1),
   // and an integer past the implementation's limit is a decoding error (RFC 7541 §5.1).
   // A lossy shift read it as index 63 instead, a valid entry, which left only the local
@@ -13529,7 +13528,7 @@ fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
   assert!(c.poll_transmit().is_none());
 }
 
-// ── #105: an id with no request entry is routed by its QUIC type ──────────────────────
+// ── An id with no request entry is routed by its QUIC type ─────────────────────────────
 //
 // Registration admits only client-initiated bidirectional ids, so every stored id is a
 // request stream. An id with no entry is routed by its type (RFC 9000 §2.1): a
@@ -13557,7 +13556,7 @@ fn uni_snapshot(s: &StaticConnection<Server, General>) -> Vec<UniSlotSnapshot> {
 
 #[test]
 fn spent_request_ids_leave_the_uni_table_and_critical_streams_unchanged() {
-  // T4 (heap tier): bytes on spent client-initiated bidirectional ids — reset ones and
+  // Heap tier: bytes on spent client-initiated bidirectional ids — reset ones and
   // never-provided ones — whatever their first byte (`0x00` the control type, `0x01` push,
   // `0x21` GREASE, `0x40` the first byte of a two-byte varint), never reach the
   // inbound-uni table, and the peer's control stream, SETTINGS and QPACK streams carry on
@@ -13628,9 +13627,9 @@ fn spent_request_ids_leave_the_uni_table_and_critical_streams_unchanged() {
   assert!(!s.is_failed());
 }
 
-/// T5 on one mode: a server-initiated bidirectional id on a client, through each inbound
-/// entrance on a fresh connection (the first failure makes every later entrance a no-op),
-/// and the same id on a server.
+/// One mode's run of a server-initiated bidirectional id on a client, through each
+/// inbound entrance on a fresh connection (the first failure makes every later entrance
+/// a no-op), and the same id on a server.
 fn server_initiated_bidi_on_each_entrance<Mo: Mode>() {
   let id = StreamId::new(1);
   let get = request_headers_frame(&GET_REQUEST[..]);
@@ -13682,7 +13681,7 @@ fn server_initiated_bidi_on_each_entrance<Mo: Mode>() {
 
 #[test]
 fn server_initiated_bidi_stream_fails_a_client_and_is_absorbed_by_a_server() {
-  // T5: RFC 9114 §6.1 makes a server-initiated bidirectional stream a connection error of
+  // RFC 9114 §6.1 makes a server-initiated bidirectional stream a connection error of
   // type H3_STREAM_CREATION_ERROR on a client, on whichever entrance it arrives: bytes,
   // FIN, or a lone RESET_STREAM, which is a receipt of the stream too (RFC 9000 §3.2).
   // `handle_stream` returns the error and every entrance raises the terminal event, in
@@ -13693,7 +13692,7 @@ fn server_initiated_bidi_stream_fails_a_client_and_is_absorbed_by_a_server() {
 
 #[test]
 fn locally_reset_tunnel_absorbs_late_bytes_fin_and_reset_without_an_event() {
-  // T7: once the CONNECT tunnel's stream is reset locally it is a spent request id like
+  // Once the CONNECT tunnel's stream is reset locally it is a spent request id like
   // any other — its late bytes, its FIN and its RESET_STREAM produce no event, no error
   // and no transmit, on either role.
   let tunnel = StreamId::new(0);
@@ -13737,7 +13736,7 @@ fn locally_reset_tunnel_absorbs_late_bytes_fin_and_reset_without_an_event() {
   assert!(s.poll_transmit().is_none());
 }
 
-/// T8 on one mode: see [`never_provided_request_id_is_spent_on_a_server`].
+/// One mode's run of [`never_provided_request_id_is_spent_on_a_server`].
 fn never_provided_request_id_on<Mo: Mode>() {
   let id = StreamId::new(4);
   let get = request_headers_frame(&GET_REQUEST[..]);
@@ -13760,21 +13759,21 @@ fn never_provided_request_id_on<Mo: Mode>() {
 
 #[test]
 fn never_provided_request_id_is_spent_on_a_server() {
-  // T8: a server's bytes, FIN and RESET_STREAM on a client-initiated bidirectional id its
+  // A server's bytes, FIN and RESET_STREAM on a client-initiated bidirectional id its
   // driver never provided produce no event and no transmit. A request's bytes must follow
   // its `provide_stream`; bytes delivered earlier are absorbed (its HEADERS type byte,
-  // 0x01, used to be read as a push stream and fail the connection).
+  // 0x01, must not be read as a push stream and fail the connection).
   never_provided_request_id_on::<Tunnel>();
   never_provided_request_id_on::<General>();
 }
 
 #[test]
 fn reset_channel_takes_four_required_aborts_and_fails_on_the_fifth() {
-  // T9, R7's boundary: a required abort holds a slot of the reset channel (`RESET_CAP`,
-  // 4) until the driver's own `poll_transmit` drains it — never until a peer or driver
-  // callback. Three undrained plus one fits; four undrained plus one fails the connection
-  // with H3_EXCESSIVE_LOAD. Both recording paths: the explicit `reset_stream` and the
-  // `Frames` carrier's deferred reset.
+  // The channel's boundary: a required abort holds a slot of the reset channel
+  // (`RESET_CAP`, 4) until the driver's own `poll_transmit` drains it — never until a
+  // peer or driver callback. Three undrained plus one fits; four undrained plus one
+  // fails the connection with H3_EXCESSIVE_LOAD. Both recording paths: the explicit
+  // `reset_stream` and the `Frames` carrier's deferred reset.
   let bad = request_headers_frame(&[(":status", "200")][..]);
   let mut sc = std::vec![0u8; 512];
   for carrier in [false, true] {
@@ -13818,7 +13817,7 @@ fn reset_channel_takes_four_required_aborts_and_fails_on_the_fifth() {
 
 #[test]
 fn request_registration_admits_only_client_initiated_bidi_ids() {
-  // T10: registration admits only client-initiated bidirectional ids (RFC 9114 §6.1), so
+  // Registration admits only client-initiated bidirectional ids (RFC 9114 §6.1), so
   // every stored id is a request stream. `provide_stream(Request, ..)` with any other id
   // fails the connection with H3_STREAM_CREATION_ERROR and registers nothing;
   // `open_request` refuses one with `StreamCreation` and touches no state.

@@ -737,7 +737,7 @@ fn bare_tier_goaway_rejections_never_fail_the_connection() {
   );
 }
 
-/// Round-2 GOAWAY fixes on the bare (`no_std`, no-alloc) tier:
+/// GOAWAY scheduling and cleanup on the bare (`no_std`, no-alloc) tier:
 /// 1. zero-progress polled `OpenRequest` is withdrawn on peer GOAWAY;
 /// 2. flow-controlled response DATA does not delay GOAWAY;
 /// 3. `consume_transmit(0)` on an empty rejection signal does not duplicate
@@ -860,7 +860,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     .expect("send_response");
   while server.poll_transmit().is_some() {}
 
-  // Finding 3 on bare: flow-controlled DATA does not delay GOAWAY.
+  // Flow-controlled DATA does not delay GOAWAY.
   server
     .send_data_on(accepted, &b"blocked"[..])
     .expect("queue DATA");
@@ -883,7 +883,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     Some(StreamKind::Existing(accepted))
   );
 
-  // Finding 2 on bare: rejection + consume_transmit(0) does not duplicate DATA.
+  // Rejection + consume_transmit(0) does not duplicate DATA.
   let rejected = H3Error::RequestRejected.code();
   let r1 = StreamId::new(4);
   server.provide_stream(StreamRole::Request, r1);
@@ -907,7 +907,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
     "DATA was reclaimed before rejection signals"
   );
 
-  // Finding 5 on bare: peer reset clears pending StopSending while keeping ResetStream.
+  // Peer reset clears pending StopSending while keeping ResetStream.
   let r2 = StreamId::new(8);
   server.provide_stream(StreamRole::Request, r2);
   assert_eq!(
@@ -932,7 +932,7 @@ fn bare_tier_goaway_round2_scheduling_and_cleanup() {
   );
   assert!(server.poll_transmit().is_none());
 
-  // Finding 4 on bare: ongoing rejections yield a turn to accepted DATA.
+  // Ongoing rejections yield a turn to accepted DATA.
   server
     .send_data_on(accepted, &b"progress"[..])
     .expect("queue accepted DATA");
@@ -2366,7 +2366,7 @@ fn bare_tier_qpack_decode_into() {
   assert!(lines.next().expect("next Ok").is_none());
 }
 
-// ── #105: an id with no request entry is routed by its QUIC type, on every tier ─────
+// ── An id with no request entry is routed by its QUIC type, on every tier ───────────
 //
 // These run on the bare tier and on the heap tiers alike: only the request store's
 // storage differs (caller-provided slots on the bare tier, a growing store elsewhere), and
@@ -2445,7 +2445,7 @@ fn valid_request_wire() -> ([u8; 256], usize) {
 
 #[test]
 fn reset_ids_absorb_late_bytes_past_any_fixed_table() {
-  // T1, #105 round 21's sequence past any fixed table: a server resets 64 request streams
+  // A sequence past any fixed table: a server resets 64 request streams
   // one after another and never gets a close callback for any of them. Then, while a
   // further carrier-deferred reset `A` is pending, late bytes arrive on every reset id.
   // No connection error; each id's RESET_STREAM goes out exactly once, with its original
@@ -2523,7 +2523,7 @@ fn reset_ids_absorb_late_bytes_past_any_fixed_table() {
 
 #[test]
 fn peer_fin_with_three_unrelated_aborts_pending_resets_its_stream() {
-  // T2, #105 round 20's sequence: three unrelated required aborts are pending and
+  // Three unrelated required aborts are pending and
   // undrained — two explicit resets and a carrier-deferred reset `A` — when stream `B`
   // ends with an incomplete FIN, or with a clean FIN after being abandoned while idle.
   // No connection error, and B gets the reset it is owed: all four drain once each, in
@@ -2617,7 +2617,8 @@ fn peer_fin_with_three_unrelated_aborts_pending_resets_its_stream() {
   }
 }
 
-/// How T3 ends one of its two request streams.
+/// How `spent_ids_in_every_order_never_fail_and_reset_once` ends one of its two
+/// request streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kill {
   /// The driver's `reset_stream`.
@@ -2631,7 +2632,8 @@ enum Kill {
   Capacity,
 }
 
-/// How T3's peer ends its sending half of a stream.
+/// How the peer in `spent_ids_in_every_order_never_fail_and_reset_once` ends its
+/// sending half of a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Close {
   Fin,
@@ -2643,27 +2645,31 @@ const T3_KILLS: [Kill; 4] = [Kill::Explicit, Kill::Carrier, Kill::Goaway, Kill::
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 const T3_KILLS: [Kill; 3] = [Kill::Explicit, Kill::Carrier, Kill::Goaway];
 
-/// T3's size: every pair of kills and of closes, every order of the two streams' three
-/// steps that keeps each stream's own order (20), and both drain cadences. On the heap
-/// tiers, which miri runs, 3² × 2² × 20 × 2 = 1440. On the bare tier, 4² pairs of kills,
-/// of which the four pairing a capacity rejection with an accepted stream keep only the
-/// 10 orders where the rejection comes first: (12 × 20 + 4 × 10) × 2² × 2 = 2240.
+/// The size of `spent_ids_in_every_order_never_fail_and_reset_once`: every pair of
+/// kills and of closes, every order of the two streams' three steps that keeps each
+/// stream's own order (20), and both drain cadences. On the heap tiers, which miri runs,
+/// 3² × 2² × 20 × 2 = 1440. On the bare tier, 4² pairs of kills, of which the four pairing
+/// a capacity rejection with an accepted stream keep only the 10 orders where the
+/// rejection comes first: (12 × 20 + 4 × 10) × 2² × 2 = 2240.
 #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
 const T3_RUNS: u32 = 2240;
 #[cfg(any(feature = "std", feature = "alloc", feature = "no-atomic"))]
 const T3_RUNS: u32 = 1440;
 
-/// The code T3's explicit kills reset with.
+/// The code the explicit kills of `spent_ids_in_every_order_never_fail_and_reset_once`
+/// reset with.
 const EXPLICIT_CODE: u64 = h3_proto::H3Error::RequestCancelled.code();
-/// The code T3's unrelated abort `Z` resets with.
+/// The code the unrelated abort `Z` of `spent_ids_in_every_order_never_fail_and_reset_once`
+/// resets with.
 const Z_CODE: u64 = h3_proto::H3Error::GeneralProtocol.code();
-/// The code T3's peer resets with.
+/// The code the peer of `spent_ids_in_every_order_never_fail_and_reset_once` resets
+/// with.
 const PEER_CODE: u64 = h3_proto::H3Error::RequestCancelled.code();
 
-/// What one T3 run saw leave the connection. Per stream (A, B, then the unrelated Z): the
-/// number of `RESET_STREAM`s and the last one's code. And the signals that broke a rule:
-/// a `STOP_SENDING` after the stream's peer half had closed, or a signal for any other
-/// stream.
+/// What one run of `spent_ids_in_every_order_never_fail_and_reset_once` saw leave the
+/// connection. Per stream (A, B, then the unrelated Z): the number of `RESET_STREAM`s and
+/// the last one's code. And the signals that broke a rule: a `STOP_SENDING` after the
+/// stream's peer half had closed, or a signal for any other stream.
 #[derive(Default)]
 struct T3Seen {
   resets: [u32; 3],
@@ -2672,8 +2678,9 @@ struct T3Seen {
   stray: u32,
 }
 
-/// Polls every queued transmit, tallying T3's abort signals into `seen`. `streams` are A,
-/// B and Z; `closed[i]` says whether `streams[i]`'s peer half has closed.
+/// Polls every queued transmit, tallying the abort signals of
+/// `spent_ids_in_every_order_never_fail_and_reset_once` into `seen`. `streams` are A, B
+/// and Z; `closed[i]` says whether `streams[i]`'s peer half has closed.
 fn t3_drain(
   server: &mut BorrowedConnection<'_, '_, '_, '_, '_, h3_proto::Server, h3_proto::General>,
   streams: [StreamId; 3],
@@ -2734,9 +2741,10 @@ fn t3_kill(
   }
 }
 
-/// Whether T3 can run `kills` in the step order `mask`. On the bare tier a capacity
-/// rejection must come before its partner's kill when the partner is an accepted stream:
-/// that kill frees a store slot, which would let the rejected request in.
+/// Whether `spent_ids_in_every_order_never_fail_and_reset_once` can run `kills` in the
+/// step order `mask`. On the bare tier a capacity rejection must come before its partner's
+/// kill when the partner is an accepted stream: that kill frees a store slot, which would
+/// let the rejected request in.
 fn t3_order_possible(kills: [Kill; 2], mask: u8) -> bool {
   #[cfg(not(any(feature = "std", feature = "alloc", feature = "no-atomic")))]
   {
@@ -2755,8 +2763,9 @@ fn t3_order_possible(kills: [Kill; 2], mask: u8) -> bool {
   true
 }
 
-/// One T3 run. `kills` and `closes` are A's and B's; step `pos` (of six) is A's when bit
-/// `pos` of `mask` is set, else B's. Each stream's own steps run in order: its kill, late
+/// One run of `spent_ids_in_every_order_never_fail_and_reset_once`. `kills` and `closes`
+/// are A's and B's; step `pos` (of six) is A's when bit `pos` of `mask` is set, else B's.
+/// Each stream's own steps run in order: its kill, late
 /// bytes, then the peer's close. `eager` drains every transmit after each step; otherwise
 /// only at the end, when the reset channel holds up to three required aborts (Z's, and
 /// A's and B's).
@@ -2860,7 +2869,7 @@ fn t3_run(kills: [Kill; 2], closes: [Close; 2], mask: u8, eager: bool) {
 
 #[test]
 fn spent_ids_in_every_order_never_fail_and_reset_once() {
-  // T3, #105 round 19's family in every order of a small set. Two request streams, A and
+  // Spent-id sequences in every order of a small set. Two request streams, A and
   // B, are each killed one of the `T3_KILLS` ways, then get late bytes, then their peer's
   // FIN or RESET_STREAM. The six steps run in every interleaving that keeps each stream's
   // own order, with the driver draining its transmits after every step or only at the end
@@ -2890,7 +2899,7 @@ fn spent_ids_in_every_order_never_fail_and_reset_once() {
 
 #[test]
 fn spent_request_ids_never_take_a_uni_slot() {
-  // T4, uni isolation, proven by behaviour (the bare tier's table cannot be inspected):
+  // Uni isolation, proven by behaviour (the bare tier's table cannot be inspected):
   // after many deliveries on spent client-initiated bidirectional ids, with first bytes
   // `0x00` (the control type), `0x01` (push), `0x21` (GREASE) and `0x40` (half a varint),
   // the inbound-uni table has exactly the slots the peer's control stream left —

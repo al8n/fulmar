@@ -12134,6 +12134,52 @@ fn small_scratch_never_hides_huffman_wire_error_in_same_field() {
 }
 
 #[test]
+fn overflowing_qpack_index_after_scratch_exhaustion_fails_the_connection() {
+  // Codex round 24's sequence on a General server. In the first HEADERS section a valid
+  // Huffman value overruns a 1-byte scratch, a local limit, so the scan goes on; then an
+  // indexed field line's static index overflows u64. Read correctly, that is an invalid
+  // static index, a connection error of type QPACK_DECOMPRESSION_FAILED (RFC 9204 §3.1),
+  // and an integer past the implementation's limit is a decoding error (RFC 7541 §5.1).
+  // A lossy shift read it as index 63 instead, a valid entry, which left only the local
+  // limit: a stream-scoped H3_EXCESSIVE_LOAD reset, with the connection still open.
+  let qpack: &[u8] = &[
+    0x00, 0x00, // prefix: Required Insert Count 0, Delta Base 0
+    0x26, b'x', b'-', b'l', b'o', b'n', b'g', // literal name "x-long", raw
+    0x84, 0x18, 0xc6, 0x31, 0x8f, // Huffman value: six 'a's, overruns a 1-byte scratch
+    0xff, // indexed field line, static, index prefix all ones (63)
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, // zero chunks, shifts 0 to 56
+    0x7e, // the chunk at shift 63: only its bit 0 fits u64, and that bit is clear
+  ];
+  let frame = headers_frame_from_qpack(qpack);
+  let id = StreamId::new(0);
+  for drop_only in [false, true] {
+    let mut s = general_server_handshaking_with_peer_settings();
+    let mut scratch = [0u8; 1];
+    {
+      let mut frames = s.handle_stream(id, &frame, &mut scratch).expect("iterator");
+      if !drop_only {
+        assert_eq!(frames.next().err(), Some(H3Error::QpackDecompressionFailed));
+      }
+    }
+    assert!(s.is_failed(), "drop_only={drop_only}");
+    let error = match s.poll_event() {
+      Some(Event::ConnError(error)) => error,
+      other => panic!("expected a connection error, got {other:?} (drop_only={drop_only})"),
+    };
+    assert_eq!(error, H3Error::QpackDecompressionFailed);
+    assert_eq!(
+      error.code(),
+      0x0200,
+      "QPACK_DECOMPRESSION_FAILED, not H3_EXCESSIVE_LOAD (0x0107)"
+    );
+    assert!(
+      s.poll_transmit().is_none(),
+      "no stream-scoped reset (drop_only={drop_only})"
+    );
+  }
+}
+
+#[test]
 fn abandoned_general_stream_retires_on_clean_fin_when_send_closed() {
   // Dropping `Frames` containing a valid bodyless final response marks a General stream
   // abandoned; when local `finish` already closed the send half, clean peer FIN must

@@ -227,9 +227,11 @@ phase, so the driver-visible contract reduces to:
   clean peer request-stream FIN at a frame boundary *after* the CONNECT HEADERS is
   a *half-close* (`Event::PeerClosed`) and does **not** make the connection
   terminal, so local sends may continue. A request-stream FIN *before* the
-  mandatory CONNECT HEADERS is an incomplete request (`H3_REQUEST_INCOMPLETE`), and
-  one mid-frame is `H3_FRAME_ERROR` — both are connection-fatal (`Event::ConnError`,
-  terminal), like every connection-fatal inbound error.
+  mandatory CONNECT HEADERS is an incomplete message (`H3_REQUEST_INCOMPLETE` on a
+  server; `H3_MESSAGE_ERROR` on a client, since RFC 9114 §8.1 defines the former for
+  a client's stream), and one mid-frame is `H3_FRAME_ERROR` — both are
+  connection-fatal (`Event::ConnError`, terminal), like every connection-fatal
+  inbound error.
 
 ### Field-section size
 

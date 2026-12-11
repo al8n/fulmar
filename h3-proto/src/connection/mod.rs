@@ -2296,7 +2296,7 @@ enum LastTransmit {
 /// | inbound method | dropped-unobserved (`request_abandoned`) |
 /// |---|---|
 /// | [`handle_stream`](Self::handle_stream) (request stream) | validation-only: drives the FSM/gate, NO `Frame::Data` surfaced (the driver never established the tunnel); a clean read stays non-terminal, premature DATA → terminal `MessageError`, a forbidden frame → its FSM error |
-/// | [`handle_stream_fin`](Self::handle_stream_fin) (request stream) | validation-only: a clean FIN surfaces NO `Event::PeerClosed` (the tunnel was never observed / established) and stays non-terminal; a malformed / mid-frame FIN → terminal (`FrameError` / `RequestIncomplete`) |
+/// | [`handle_stream_fin`](Self::handle_stream_fin) (request stream) | validation-only: a clean FIN surfaces NO `Event::PeerClosed` (the tunnel was never observed / established) and stays non-terminal; a malformed / mid-frame FIN → terminal (`FrameError` mid-frame; an incomplete message is `RequestIncomplete` on a server, `MessageError` on a client) |
 ///
 /// Abandonment ITSELF is not a connection failure: a lazy driver dropping an iterator
 /// is not a protocol violation, so readiness simply stays ungranted (server
@@ -3265,27 +3265,27 @@ where
   }
 
   /// Schedules a local `RESET_STREAM(H3_REQUEST_CANCELLED)` (without `STOP_SENDING`)
-  /// for a peer-reset `General` stream `id` at already-resolved stable slot
-  /// `idx` whose local send half had not yet finished on the wire, immediately recycling
-  /// any seeded HEADERS buffer (and dropping any unseeded recv buffer).
+  /// for the peer-reset `General` stream at already-resolved stable slot `idx` whose
+  /// local send half had not yet finished on the wire, immediately recycling any seeded
+  /// HEADERS buffer (and dropping any unseeded recv buffer).
   ///
   /// Kept strictly separate from `pending_resets` on every storage tier so peer
   /// cancellations never occupy the bounded inline slots required by application
   /// `reset_stream`, carrier errors, or capacity backstops regardless of callback order:
-  /// `id` parks in place inside its existing `streams` slot (`CancelPending`), stays
-  /// counted against `streams` until emitted with an explicit cap of
+  /// the stream parks in place inside its existing `streams` slot (`CancelPending`),
+  /// stays counted against `streams` until emitted with an explicit cap of
   /// [`MAX_PENDING_PEER_CANCELS`] (failing closed with [`H3Error::ExcessiveLoad`] if
   /// transport stream closures outpace transmit polling), and links its stable 1-based
   /// slot index onto the FIFO `cancel_head`..`cancel_tail` list for O(1) direct removal
   /// in `poll_transmit`.
-  fn schedule_peer_reset_cancel(&mut self, id: StreamId, idx: usize)
+  ///
+  /// The stream has no abort recorded in `pending_resets`: the only caller,
+  /// [`handle_stream_reset`](Self::handle_stream_reset), has reconciled deferred resets
+  /// and found it live, and registration refuses an id whose abort is pending.
+  fn schedule_peer_reset_cancel(&mut self, idx: usize)
   where
     EventBuf: AsMut<[Option<Event>]>,
   {
-    if self.pending_resets.contains(id) {
-      self.remove_stream_at(idx);
-      return;
-    }
     if self.cancel_len >= MAX_PENDING_PEER_CANCELS {
       self.remove_stream_at(idx);
       self.fail(H3Error::ExcessiveLoad);
@@ -3363,14 +3363,15 @@ where
     }
   }
 
-  /// Maps a request-stream FIN error to the wire error code permitted for this role and
-  /// mode: RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` (`0x010d`) for servers whose
-  /// client ended the request stream before a complete request arrived, so a `General`
-  /// client whose server ended the stream before a final response resets with
-  /// `H3_MESSAGE_ERROR` (`0x010e`). Mid-frame truncation stays `H3_FRAME_ERROR`, and
-  /// `Tunnel` connections retain their connection-fatal `ConnError` mapping.
+  /// Maps a request-stream FIN error to the wire error code permitted for this role.
+  /// RFC 9114 §8.1 defines `H3_REQUEST_INCOMPLETE` (`0x010d`) as a server's view of a
+  /// client's stream: "The client's stream terminated without containing a fully formed
+  /// request." So a client, `General` or `Tunnel`, whose server ended the stream before
+  /// a final response uses `H3_MESSAGE_ERROR` (`0x010e`) instead: a `General` client
+  /// resets the stream with it, and a `Tunnel` client fails the connection with it.
+  /// Mid-frame truncation stays `H3_FRAME_ERROR`.
   const fn map_stream_fin_error(error: H3Error) -> H3Error {
-    if !Mo::IS_TUNNEL && Ro::IS_CLIENT && matches!(error, H3Error::RequestIncomplete) {
+    if Ro::IS_CLIENT && matches!(error, H3Error::RequestIncomplete) {
       H3Error::MessageError
     } else {
       error
@@ -4878,7 +4879,7 @@ where
         self.last_tx = LastTransmit::None;
       }
       if send_open || purged {
-        self.schedule_peer_reset_cancel(id, idx);
+        self.schedule_peer_reset_cancel(idx);
       } else {
         self.remove_stream_at(idx);
       }
@@ -4938,9 +4939,9 @@ where
   ///       also closed (a full close);
   ///   - a malformed FIN — at a frame boundary while the leading message is still
   ///     incomplete (no HEADERS, or only interim 1xx leading sections —
-  ///     [`H3Error::RequestIncomplete`] for servers, [`H3Error::MessageError`] on a
-  ///     general client since RFC 9114 §8.1 reserves `H3_REQUEST_INCOMPLETE` for
-  ///     servers) or mid-frame ([`H3Error::FrameError`], RFC 9114 §7.1, connection-fatal
+  ///     [`H3Error::RequestIncomplete`] on a server, [`H3Error::MessageError`] on any
+  ///     client since RFC 9114 §8.1 defines `H3_REQUEST_INCOMPLETE` for a client's
+  ///     stream) or mid-frame ([`H3Error::FrameError`], RFC 9114 §7.1, connection-fatal
   ///     on both modes) — is scoped by whether the connection is a CONNECT tunnel (the
   ///     `Mode` marker `Mo::IS_TUNNEL`): on a tunnel it is connection-fatal
   ///     ([`Event::ConnError`], terminal); on a **general** connection a frame-boundary
@@ -5093,8 +5094,8 @@ where
           }
         }
         // A FIN with no completed leading message — before any HEADERS or after ONLY
-        // interim 1xx leading sections (`RequestIncomplete` for servers, mapped to
-        // `MessageError` on a General client per RFC 9114 §8.1) — or mid-frame
+        // interim 1xx leading sections (`RequestIncomplete` on a server, mapped to
+        // `MessageError` on any client per RFC 9114 §8.1) — or mid-frame
         // (`FrameError`), scoped by `Mo::IS_TUNNEL`: connection-fatal on the tunnel (make
         // it terminal so a later send is rejected, signalled once), a stream-scoped reset
         // on a general connection (RFC 9114 §4.1.2 — free + `RESET_STREAM`, connection live).
@@ -5305,16 +5306,10 @@ where
       self.last_tx = LastTransmit::Ring;
       return self.tx.poll();
     }
-    // Nothing else is ready: drain any remaining signal (required before best-effort) so
-    // `poll_transmit` never reports idle while one is pending.
-    if let Some(kind) = self
-      .pop_required_reset()
-      .or_else(|| self.pending_resets.pop_best_effort())
-    {
-      self.reset_signal_streak = 0;
-      self.last_tx = LastTransmit::Signal;
-      return Some(Transmit::new(kind, &[], false));
-    }
+    // Nothing is pending: the signal block above is skipped only when GOAWAY or the byte
+    // ring is ready, and then one of the two branches above returns. So it ran, found no
+    // signal, and nothing since has queued one; `poll_transmit` never reports idle while
+    // a signal is pending.
     self.reset_signal_streak = 0;
     None
   }
@@ -5946,14 +5941,12 @@ where
         // QUIC stream opens — before any HEADERS — so registration alone is not
         // enough; block until `handle_stream` has yielded `Frame::Request` (which
         // sets the tunnel entry's `observed`). Enforces "accept after the request
-        // arrives". A missing tunnel slot / entry reads as not-yet-observed.
+        // arrives". A missing tunnel slot / entry reads as not-yet-observed. (A tunnel
+        // entry is never `CancelPending`: only a `General` peer reset parks one.)
         let id = self.tunnel_id.ok_or(Error::WouldBlock)?;
         let Some(entry) = self.streams.get(id) else {
           return Err(Error::WouldBlock);
         };
-        if entry.is_cancel_pending() {
-          return Err(Error::WouldBlock);
-        }
         if !entry.observed {
           return Err(Error::WouldBlock);
         }
@@ -6025,11 +6018,15 @@ where
   /// phase (it stays whatever the connection-level lifecycle set it to).
   ///
   /// Returns:
-  /// - [`Error::WouldBlock`] — the request on `id` has not been observed yet, the
-  ///   peer's SETTINGS have not arrived (its `MAX_FIELD_SECTION_SIZE` is unknown), or
-  ///   the transmit ring is momentarily full (drain it with
+  /// - [`Error::WouldBlock`] — the request registered on `id` has not been observed yet,
+  ///   the peer's SETTINGS have not arrived (its `MAX_FIELD_SECTION_SIZE` is unknown),
+  ///   or the transmit ring is momentarily full (drain it with
   ///   [`poll_transmit`](Connection::poll_transmit) and retry).
-  /// - [`Error::Closed`] — the connection is closing/failed, or setup has not run.
+  /// - [`Error::Closed`] — the connection is closing/failed, or setup has not run; or
+  ///   `id` can never take a response, because the peer reset the stream or `id` is
+  ///   spent (reset, retired, rejected or never provided).
+  ///   [`send_data_on`](Connection::send_data_on) and [`finish`](Connection::finish)
+  ///   report the same.
   /// - [`Error::Protocol`]`(`[`H3Error::FrameUnexpected`]`)` — an out-of-sequence
   ///   response: a second response after the final one, or any response after
   ///   [`finish`](Connection::finish) (see the sequence rule above).
@@ -6118,11 +6115,19 @@ where
   /// per-`id` (not the single tunnel slot) and has no exactly-once short-circuit
   /// (interim 1xx then final responses are several `send_response` calls).
   ///
-  /// Materializes a deferred stream-scoped reset FIRST (`apply_pending_reset`), so a
-  /// stream condemned by a `Frames` carrier is removed from `streams` before the
-  /// `observed` read — its `id` then reads as not-yet-observed (`Error::WouldBlock`), so
-  /// a condemned stream is never responded on. A malformed request is also never marked
-  /// `observed` (the flip runs only AFTER validation), so the two defenses compose.
+  /// A request id with no entry is spent (reset, retired, rejected or never provided),
+  /// so it is [`Error::Closed`]: the driver responds only to a request it observed, and
+  /// an observed request had an entry, so this id can never take a response. A parked
+  /// peer-reset cancellation (`CancelPending`) can never take one either, so it is
+  /// [`Error::Closed`] too, as it is for [`send_data_on`](Self::send_data_on) and
+  /// [`finish`](Self::finish). [`Error::WouldBlock`] tells the caller to pump inbound
+  /// bytes and retry, so it is kept for a registered request not yet observed.
+  ///
+  /// Materializes deferred stream-scoped resets FIRST (`reconcile_pending_resets`), so a
+  /// stream condemned by a `Frames` carrier is removed from `streams` before the lookup —
+  /// its `id` then reads as spent ([`Error::Closed`]), so a condemned stream is never
+  /// responded on. A malformed request is also never marked `observed` (the flip runs
+  /// only AFTER validation), so the two defenses compose.
   ///
   /// Enforces the SERVER leading-HEADERS sequence (RFC 9114 §4.1.2: zero or more interim
   /// 1xx, then exactly one final response) via the stream's [`SendState`]: a response is
@@ -6145,14 +6150,17 @@ where
       // Terminal, or setup not yet run: the response must not be sent.
       Phase::Closing | Phase::Failed | Phase::Created => Err(Error::Closed),
       Phase::Handshaking | Phase::Open => {
-        // The request on `id` must be observed first (registration alone is not
-        // enough); a missing entry reads as not-yet-observed.
+        // No entry: a spent request id (reset, retired, rejected or never provided); a
+        // request the driver observed had an entry. A `CancelPending` entry is a
+        // peer-reset stream awaiting only its local `RESET_STREAM`. Neither can ever take
+        // a response, so neither is a retriable `WouldBlock`.
         let Some(entry) = self.streams.get(id) else {
-          return Err(Error::WouldBlock);
+          return Err(Error::Closed);
         };
         if entry.is_cancel_pending() {
-          return Err(Error::WouldBlock);
+          return Err(Error::Closed);
         }
+        // The request on `id` must be observed first (registration alone is not enough).
         if !entry.observed {
           return Err(Error::WouldBlock);
         }

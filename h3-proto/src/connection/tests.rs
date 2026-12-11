@@ -3574,24 +3574,32 @@ fn grease_uni_stream_is_ignored() {
 }
 
 #[test]
-fn handle_stream_fin_before_headers_is_request_incomplete() {
-  // The request FSM is fresh (a frame boundary, but BEFORE the mandatory CONNECT
-  // HEADERS were decoded). A FIN here is an incomplete request, not a clean
-  // half-close: it must enqueue ConnError(RequestIncomplete) and make the
-  // connection terminal (so a peer cannot FIN the request stream before the CONNECT
-  // exchange and leave the connection stuck handshaking).
-  let mut c: StaticConnection<Client> = Connection::new();
-  let id = StreamId::new(8);
+fn tunnel_client_fin_before_final_response_fails_with_message_error() {
+  // A CONNECT client sent its request, and the server FINs the stream before any
+  // response HEADERS: the response is incomplete, not a clean half-close. RFC 9114 §8.1
+  // defines H3_REQUEST_INCOMPLETE (0x010d) for a client's stream, so the client fails
+  // the connection with H3_MESSAGE_ERROR (0x010e), the code a General client resets the
+  // stream with. The connection turns terminal, so a peer cannot FIN the request stream
+  // before the CONNECT exchange and leave the connection stuck handshaking.
+  let id = StreamId::new(0);
+  let mut c = client_after_peer_settings(&[0x08, 0x01]);
+  c.open_with(&CONNECT_REQUEST[..]).expect("open_with");
   c.provide_stream(StreamRole::Request, id);
   c.handle_stream_fin(id);
+  let error = match c.poll_event() {
+    Some(Event::ConnError(error)) => error,
+    other => panic!("expected a connection error, got {other:?}"),
+  };
+  assert_eq!(error, H3Error::MessageError);
   assert_eq!(
-    c.poll_event(),
-    Some(Event::ConnError(H3Error::RequestIncomplete))
+    error.code(),
+    0x010e,
+    "H3_MESSAGE_ERROR, not the server's H3_REQUEST_INCOMPLETE (0x010d)"
   );
   assert_eq!(c.poll_event(), None);
   assert!(
     c.is_terminal(),
-    "a FIN before the CONNECT HEADERS makes the connection terminal"
+    "a FIN before the CONNECT response makes the connection terminal"
   );
 }
 
@@ -6238,8 +6246,8 @@ fn clean_request_fin_after_headers_is_peer_closed_and_not_a_teardown() {
   // FSM reached Tunnel) is the graceful PeerClosed signal, NOT a connection-fatal
   // error — the peer merely half-closed its send side of an established tunnel, so
   // the connection is not forced terminal here. (Contrast with
-  // `handle_stream_fin_before_headers_is_request_incomplete`: a FIN BEFORE the
-  // HEADERS is fatal.)
+  // `tunnel_client_fin_before_final_response_fails_with_message_error`: a FIN BEFORE
+  // the HEADERS is fatal.)
   //
   // A tunnel-lifecycle `PeerClosed` is gated on the tunnel being established
   // (`tunnel_established`), not merely on the FSM reaching `Tunnel` (the HEADERS
@@ -6274,11 +6282,13 @@ fn clean_request_fin_after_headers_is_peer_closed_and_not_a_teardown() {
 }
 
 #[test]
-fn client_interim_then_fin_on_tunnel_is_request_incomplete_conn_error() {
+fn client_interim_then_fin_on_tunnel_is_message_error_conn_error() {
   // A client receives ONLY an interim 1xx (103), then the peer FINs. An interim leaves the
-  // leading message INCOMPLETE (no final response arrived), so the FIN is
-  // `RequestIncomplete`, not a clean / deferred half-close. On the CONNECT tunnel this is
-  // connection-fatal: ConnError(RequestIncomplete), terminal, NO PeerClosed.
+  // leading message INCOMPLETE (no final response arrived), so the FIN is an incomplete
+  // message, not a clean / deferred half-close; on a client that is `MessageError`
+  // (RFC 9114 §8.1 defines `H3_REQUEST_INCOMPLETE` for a client's stream). On the
+  // CONNECT tunnel this is connection-fatal: ConnError(MessageError), terminal, NO
+  // PeerClosed.
   let mut c = Connection::<Client>::new();
   let id = StreamId::new(0);
   c.provide_stream(StreamRole::Request, id); // is_tunnel = true
@@ -6308,8 +6318,8 @@ fn client_interim_then_fin_on_tunnel_is_request_incomplete_conn_error() {
   c.handle_stream_fin(id);
   assert_eq!(
     c.poll_event(),
-    Some(Event::ConnError(H3Error::RequestIncomplete)),
-    "a FIN after only an interim is RequestIncomplete, connection-fatal on the tunnel"
+    Some(Event::ConnError(H3Error::MessageError)),
+    "a FIN after only an interim is MessageError on a client, connection-fatal on the tunnel"
   );
   assert!(
     !matches!(c.poll_event(), Some(Event::PeerClosed)),
@@ -13478,11 +13488,13 @@ fn implicitly_acked_zero_byte_fin_matches_explicit_consume_across_peer_reset() {
 // stream, absorbed; and a server-initiated bidirectional id on a client is a
 // stream-creation error (RFC 9114 §6.1).
 
-/// A comparable snapshot of the inbound-uni table: each slot's stream id, its classified
-/// role (`None` while its type varint is still pending), and the pending varint bytes.
-fn uni_snapshot(
-  s: &StaticConnection<Server, General>,
-) -> Vec<Option<(u64, Option<UniRole>, Vec<u8>)>> {
+/// One inbound-uni slot as [`uni_snapshot`] records it: `None` if empty, else the stream
+/// id, its classified role (`None` while its type varint is still pending), and the
+/// pending varint bytes.
+type UniSlotSnapshot = Option<(u64, Option<UniRole>, Vec<u8>)>;
+
+/// A comparable snapshot of the inbound-uni table, one [`UniSlotSnapshot`] per slot.
+fn uni_snapshot(s: &StaticConnection<Server, General>) -> Vec<UniSlotSnapshot> {
   s.uni
     .iter()
     .map(|slot| {
@@ -13803,4 +13815,62 @@ fn request_registration_admits_only_client_initiated_bidi_ids() {
     c.open_request(StreamId::new(0), &GET_REQUEST[..])
       .expect("a client-initiated bidirectional id opens");
   }
+}
+
+#[test]
+fn send_response_on_a_peer_reset_or_spent_stream_is_closed() {
+  // A General server observes request 0, then the client resets it
+  // (H3_REQUEST_CANCELLED). The entry parks as `CancelPending` until `poll_transmit`
+  // sends our own RESET_STREAM, and after that it is gone: the id is spent. In neither
+  // state can the stream take a response, so `send_response` is `Closed`, not the
+  // `WouldBlock` that tells a driver to pump and retry, which it would do forever.
+  // `send_data_on` and `finish` agree in both states.
+  let id = StreamId::new(0);
+  let get = request_headers_frame(&GET_REQUEST[..]);
+  let mut scratch = [0u8; 512];
+  let mut s = general_server_handshaking_with_peer_settings();
+  {
+    let mut frames = s.handle_stream(id, &get, &mut scratch).expect("frames");
+    assert!(matches!(frames.next(), Ok(Some(Frame::Request(_)))));
+  }
+  s.handle_stream_reset(id, 0x010c);
+  assert!(
+    s.streams
+      .get(id)
+      .is_some_and(StreamEntry::is_cancel_pending),
+    "the peer reset parks the entry until our RESET_STREAM goes out"
+  );
+  assert_eq!(
+    s.send_response(id, &RESPONSE[..], true),
+    Err(Error::Closed),
+    "parked"
+  );
+  assert_eq!(
+    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
+    Err(Error::Closed),
+    "parked"
+  );
+  assert_eq!(s.finish(id), Err(Error::Closed), "parked");
+  assert_eq!(
+    s.poll_transmit().map(|t| t.kind()),
+    Some(StreamKind::ResetStream {
+      id,
+      code: H3Error::RequestCancelled.code()
+    })
+  );
+  assert!(s.streams.get(id).is_none(), "sending it frees the entry");
+  assert_eq!(
+    s.send_response(id, &RESPONSE[..], true),
+    Err(Error::Closed),
+    "spent"
+  );
+  assert_eq!(
+    s.send_data_on(id, bytes::Bytes::from_static(b"body")),
+    Err(Error::Closed),
+    "spent"
+  );
+  assert_eq!(s.finish(id), Err(Error::Closed), "spent");
+  assert!(s.poll_transmit().is_none());
+  assert_eq!(s.poll_event(), None);
+  assert!(!s.is_failed());
 }

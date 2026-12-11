@@ -64,11 +64,13 @@ pub enum H3Error {
   /// `H3_FRAME_ERROR` (0x0106).
   #[error("H3_FRAME_ERROR")]
   FrameError,
-  /// `H3_REQUEST_INCOMPLETE` (0x010d): the request stream terminated before the
-  /// mandatory CONNECT HEADERS were received. A peer that FINs the request stream
-  /// before sending the CONNECT request / response field section has sent an
-  /// incomplete request (RFC 9114 §8.1), so the connection is closed rather than
-  /// left waiting for HEADERS that will never arrive.
+  /// `H3_REQUEST_INCOMPLETE` (0x010d): a client's request stream terminated before a
+  /// complete request arrived (RFC 9114 §8.1), for instance with a FIN before its
+  /// request field section. The connection reports it only on a server: a client whose
+  /// server ends the stream before a final response reports
+  /// [`MessageError`](Self::MessageError) instead.
+  /// On a CONNECT tunnel the connection is closed rather than left waiting for HEADERS
+  /// that will never arrive; on a `General` connection only that stream is reset.
   #[error("H3_REQUEST_INCOMPLETE")]
   RequestIncomplete,
   /// `H3_MESSAGE_ERROR` (0x010e): a request or response message was malformed

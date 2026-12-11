@@ -533,11 +533,16 @@ impl core::fmt::Debug for ClientTunnelOutcome<'_> {
 ///
 /// `#[non_exhaustive]` for the same reason [`ClientTunnelOutcome`] is: these are
 /// classifications this core reports, not a set the RFCs closed.
+///
+/// The `Upgrade` and `Connect` variants are `#[non_exhaustive]` too, so a field
+/// added to one, as `expect_other` was, does not break a consumer's pattern;
+/// match them with `..`.
 #[non_exhaustive]
 pub enum ServerTunnelRequest<'a> {
   /// RFC 9110 §7.8: a bodiless request stating both halves of an upgrade offer.
   /// Which protocol to switch to — and whether to switch at all, which §7.8
   /// leaves a MAY — is the caller's, out of `head`.
+  #[non_exhaustive]
   Upgrade {
     /// The request head.
     head: HeadView<'a>,
@@ -559,6 +564,7 @@ pub enum ServerTunnelRequest<'a> {
   },
   /// RFC 9110 §9.3.6: a CONNECT naming its tunnel destination in the RFC 9112
   /// §3.2.3 `uri-host ":" port` form.
+  #[non_exhaustive]
   Connect {
     /// The request head.
     head: HeadView<'a>,

@@ -224,14 +224,15 @@ const EXPECT: &str = "Expect";
 /// `Transfer-Encoding`.
 const TE_FIELD: &str = "TE";
 
-/// That option, as a token to look for in a caller's `Connection` list.
+/// The `upgrade` connection option, as a token to look for in a caller's
+/// `Connection` list.
 const UPGRADE_OPTION: &str = "upgrade";
 
 /// The `TE` connection option RFC 9110 §10.1.4 requires beside the field, as a
 /// token to look for in a caller's `Connection` list.
 const TE_OPTION: &str = "te";
 
-/// The value of that option, as this core writes it.
+/// The value of the `close` connection option, as this core writes it.
 const CLOSE: &[u8] = b"close";
 
 /// The same option as a token to look for in a caller's list (RFC 9112 §9.6).

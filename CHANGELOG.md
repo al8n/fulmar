@@ -51,10 +51,10 @@ other than `100-continue` reached a server only as raw head bytes, so answering
   `TE` option, or when it breaks its grammar**: RFC 9112 §7.4's two MUSTs and
   RFC 9110 §10.1.4's `t-codings`. `trailers` stands alone, a parameter has no
   whitespace around its `=`, and a weight is a `qvalue` of at most three
-  decimals that comes last. Each refusal is named. The rules bind `open_request`
-  and Tunnel's `open_upgrade` / `open_connect`, response heads, and trailers,
-  where a `TE` is refused (RFC 9110 §6.5.1). What a recipient reads is unchanged.
-- **The `no-panic` link proof** shims `SenderTe`.
+  decimals that comes last. Each refusal is named. The two MUSTs bind
+  `open_request` and Tunnel's `open_upgrade` / `open_connect` only; the grammar
+  binds every head, response heads included, and a trailer section, where a `TE`
+  is refused (RFC 9110 §6.5.1). What a recipient reads is unchanged.
 
 ## `http-semantics` — `grammar::comment_end`, `range::AcceptRanges`, `forwarding` and `te`
 
@@ -72,7 +72,8 @@ other than `100-continue` reached a server only as raw head bytes, so answering
   crate still writes neither field.
 - **`te::SenderTe`**: RFC 9110 §10.1.4's `TE` read as a SENDER may write it,
   with `TeError` naming each refusal.
-- **The `no-panic` link proof** shims `SenderTe`.
+- **The `no-panic` link proof** shims `comment_end`, `AcceptRanges`,
+  `parse_max_forwards`, `MaxForwards::decide`, `via` and `SenderTe`.
 
 ## `websocket-proto` — the h1 client handshake refuses an extra `TE`
 

@@ -35,7 +35,8 @@
 //! # Panic-freedom
 //!
 //! Nothing is indexed and no operator can overflow: the value is folded with
-//! `checked_mul` and `checked_add`, the decrement is a `checked_sub`, and the
+//! `checked_mul` and `checked_add`, where an overflow is a value of its own
+//! rather than a fault, the decrement is a `checked_sub`, and the
 //! `Via` walk moves its cursor with `saturating_add` over offsets that never
 //! pass a line's length. `tests/no_panic.rs` holds the link-time proof, over
 //! [`parse_max_forwards`], [`MaxForwards::decide`] and [`via`].
@@ -54,7 +55,8 @@ const OPTIONS: &str = "OPTIONS";
 /// Why a byte string is not an RFC 9110 §7.6.2 `Max-Forwards` value.
 ///
 /// One variant per rule that can refuse, so a test can assert the REASON
-/// rather than the refusal.
+/// rather than the refusal. There is one rule today: a digit run of any length
+/// is a value, so no count is refused for its size (see [`MaxForwardsValue`]).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MaxForwardsError {
@@ -62,24 +64,33 @@ pub enum MaxForwardsError {
   /// digit — a sign, a space, or the comma two field lines join into.
   #[error("Max-Forwards value is not 1*DIGIT")]
   NotDigits,
-  /// The value is all digits and names more than [`u64::MAX`] forwards.
-  ///
-  /// Refused rather than clamped. A clamp would hand the caller a number the
-  /// sender did not write, and the field's whole job is a count the next
-  /// recipient decrements: §7.6.2 calls the value "a decimal integer
-  /// indicating the remaining number of times this request message can be
-  /// forwarded", and a count read wrong is a request forwarded a different
-  /// number of times than its sender asked.
-  #[error("Max-Forwards value is greater than a u64 holds")]
-  Overflow,
+}
+
+/// A received `Max-Forwards` value, as [`parse_max_forwards`] read it.
+///
+/// RFC 9110 §7.6.2's grammar is `Max-Forwards = 1*DIGIT`, with no bound on the
+/// digits, so a run naming more than [`u64::MAX`] forwards is grammatical and
+/// is no error. It is a value of its own rather than a clamp to the largest
+/// count, because a clamp would hand the caller a number the sender did not
+/// write; [`MaxForwards::decide`] answers it exactly.
+///
+/// Not `#[non_exhaustive]`: a `1*DIGIT` value either fits in a `u64` or does
+/// not.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum MaxForwardsValue {
+  /// The value, which fits in a `u64`.
+  Count(u64),
+  /// All digits, and naming more than [`u64::MAX`] forwards.
+  AboveU64,
 }
 
 /// Reads an RFC 9110 §7.6.2 `Max-Forwards` value: `Max-Forwards = 1*DIGIT`.
 ///
 /// RFC 9110 §7.6.2: "The Max-Forwards value is a decimal integer indicating the
 /// remaining number of times this request message can be forwarded." Leading
-/// zeros keep the sum where it was and cost nothing, so `007` is 7; a value is
-/// refused for the number it names and never for its length.
+/// zeros keep the sum where it was and cost nothing, so `007` is 7, and a value
+/// is never refused for its length: digits naming more than [`u64::MAX`] read
+/// as [`MaxForwardsValue::AboveU64`].
 ///
 /// `value` is one field line's value with its OWS already trimmed, as
 /// `h1-proto` hands each of them; [`trim_ows`](crate::grammar::trim_ows) does
@@ -91,9 +102,8 @@ pub enum MaxForwardsError {
 /// # Errors
 ///
 /// [`MaxForwardsError::NotDigits`] for a value that is not `1*DIGIT`, the empty
-/// one included, and [`MaxForwardsError::Overflow`] for digits naming more than
-/// [`u64::MAX`].
-pub fn parse_max_forwards(value: &[u8]) -> Result<u64, MaxForwardsError> {
+/// one included. Digits naming more than [`u64::MAX`] are not an error.
+pub fn parse_max_forwards(value: &[u8]) -> Result<MaxForwardsValue, MaxForwardsError> {
   // Emptiness is checked as a digit rule rather than on its own, because an
   // empty slice is vacuously all digits and would otherwise fold to zero.
   if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
@@ -101,14 +111,16 @@ pub fn parse_max_forwards(value: &[u8]) -> Result<u64, MaxForwardsError> {
   }
   // Every byte is a digit by now, which is what makes `wrapping_sub` the
   // digit's value rather than a guess at one.
-  value
-    .iter()
-    .try_fold(0u64, |count, &digit| {
-      count
-        .checked_mul(10)?
-        .checked_add(u64::from(digit.wrapping_sub(b'0')))
-    })
-    .ok_or(MaxForwardsError::Overflow)
+  Ok(
+    value
+      .iter()
+      .try_fold(0u64, |count, &digit| {
+        count
+          .checked_mul(10)?
+          .checked_add(u64::from(digit.wrapping_sub(b'0')))
+      })
+      .map_or(MaxForwardsValue::AboveU64, MaxForwardsValue::Count),
+  )
 }
 
 /// What RFC 9110 §7.6.2 tells an intermediary to do with a request that
@@ -163,13 +175,21 @@ impl MaxForwards {
   /// `received` is what [`parse_max_forwards`] read; a request that carried no
   /// `Max-Forwards` at all is not this function's, since §7.6.2 binds a request
   /// "containing a Max-Forwards header field".
-  pub fn decide(method: &str, received: u64, maximum: u64) -> Self {
+  ///
+  /// [`MaxForwardsValue::AboveU64`] answers [`Forward`](Self::Forward) with
+  /// `maximum`, exactly: the received value decremented by one is at least
+  /// [`u64::MAX`], which is at least `maximum`, so the lesser of the two is
+  /// `maximum`.
+  pub fn decide(method: &str, received: MaxForwardsValue, maximum: u64) -> Self {
     if method != TRACE && method != OPTIONS {
       return Self::MayIgnore;
     }
-    match received.checked_sub(1) {
-      None => Self::RespondAsFinal,
-      Some(decremented) => Self::Forward(decremented.min(maximum)),
+    match received {
+      MaxForwardsValue::AboveU64 => Self::Forward(maximum),
+      MaxForwardsValue::Count(count) => match count.checked_sub(1) {
+        None => Self::RespondAsFinal,
+        Some(decremented) => Self::Forward(decremented.min(maximum)),
+      },
     }
   }
 }

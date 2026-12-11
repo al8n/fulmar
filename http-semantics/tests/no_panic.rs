@@ -236,7 +236,7 @@ use http_semantics::{
   date::{
     DateError, HttpDate, IMF_FIXDATE_LEN, format_imf_fixdate, parse_http_date, parse_http_date_from,
   },
-  forwarding::{MaxForwards, MaxForwardsError, parse_max_forwards, via},
+  forwarding::{MaxForwards, MaxForwardsError, MaxForwardsValue, parse_max_forwards, via},
   grammar::{
     CommentError, MAX_COMMENT_DEPTH, ParamSyntax, ParamValue, comment_end, parameterised_list,
   },
@@ -2951,8 +2951,8 @@ fn accept_ranges_is_panic_free() {
 
 no_panic_shim! {
   /// Shim over `forwarding::parse_max_forwards` — the digit test in front of a
-  /// checked fold, which refuses an overflow rather than wrapping it.
-  fn shim_parse_max_forwards(value: &[u8]) -> Result<u64, MaxForwardsError> {
+  /// checked fold, which reads an overflow as a value rather than wrapping it.
+  fn shim_parse_max_forwards(value: &[u8]) -> Result<MaxForwardsValue, MaxForwardsError> {
     parse_max_forwards(value)
   }
 }
@@ -2961,7 +2961,11 @@ no_panic_shim! {
   /// Shim over `forwarding::MaxForwards::decide` — the method comparison, the
   /// checked decrement and the clamp, every argument opaque so no branch of the
   /// three is folded against a constant.
-  fn shim_max_forwards_decide(method: &str, received: u64, maximum: u64) -> MaxForwards {
+  fn shim_max_forwards_decide(
+    method: &str,
+    received: MaxForwardsValue,
+    maximum: u64,
+  ) -> MaxForwards {
     MaxForwards::decide(method, received, maximum)
   }
 }
@@ -2969,32 +2973,72 @@ no_panic_shim! {
 #[test]
 fn max_forwards_is_panic_free() {
   for (value, want) in [
-    (b"0".as_slice(), Ok(0)),
-    (b"007", Ok(7)),
-    (b"18446744073709551615", Ok(u64::MAX)),
-    (b"18446744073709551616", Err(MaxForwardsError::Overflow)),
+    (b"0".as_slice(), Ok(MaxForwardsValue::Count(0))),
+    (b"007", Ok(MaxForwardsValue::Count(7))),
+    (
+      b"18446744073709551615",
+      Ok(MaxForwardsValue::Count(u64::MAX)),
+    ),
+    (b"18446744073709551616", Ok(MaxForwardsValue::AboveU64)),
     (b"", Err(MaxForwardsError::NotDigits)),
     (b"1,2", Err(MaxForwardsError::NotDigits)),
   ] {
     assert_eq!(shim_parse_max_forwards(black_box(value)), want, "{value:?}");
   }
   for (method, received, maximum, want) in [
-    ("TRACE", 0, 10, MaxForwards::RespondAsFinal),
-    ("OPTIONS", 0, 10, MaxForwards::RespondAsFinal),
-    ("GET", 0, 10, MaxForwards::MayIgnore),
-    ("TRACE", 3, 10, MaxForwards::Forward(2)),
-    ("OPTIONS", u64::MAX, 10, MaxForwards::Forward(10)),
     (
       "TRACE",
-      u64::MAX,
+      MaxForwardsValue::Count(0),
+      10,
+      MaxForwards::RespondAsFinal,
+    ),
+    (
+      "OPTIONS",
+      MaxForwardsValue::Count(0),
+      10,
+      MaxForwards::RespondAsFinal,
+    ),
+    (
+      "GET",
+      MaxForwardsValue::Count(0),
+      10,
+      MaxForwards::MayIgnore,
+    ),
+    (
+      "TRACE",
+      MaxForwardsValue::Count(3),
+      10,
+      MaxForwards::Forward(2),
+    ),
+    (
+      "OPTIONS",
+      MaxForwardsValue::Count(u64::MAX),
+      10,
+      MaxForwards::Forward(10),
+    ),
+    (
+      "TRACE",
+      MaxForwardsValue::Count(u64::MAX),
       u64::MAX,
       MaxForwards::Forward(u64::MAX - 1),
+    ),
+    (
+      "TRACE",
+      MaxForwardsValue::AboveU64,
+      10,
+      MaxForwards::Forward(10),
+    ),
+    (
+      "GET",
+      MaxForwardsValue::AboveU64,
+      10,
+      MaxForwards::MayIgnore,
     ),
   ] {
     assert_eq!(
       shim_max_forwards_decide(black_box(method), black_box(received), black_box(maximum)),
       want,
-      "{method} {received} {maximum}"
+      "{method} {received:?} {maximum}"
     );
   }
 }

@@ -64,7 +64,9 @@ other than `100-continue` reached a server only as raw head bytes, so answering
   `comment`, read to its closing parenthesis, with nesting bounded at 32.
 - **`range::AcceptRanges`**: RFC 9110 §14.3, read across every field line, with
   `accepts_bytes`, `names_none` and `units`.
-- **`forwarding`**: §7.6.2's `parse_max_forwards` and `MaxForwards::decide`, the
+- **`forwarding`**: §7.6.2's `parse_max_forwards`, which reads a `MaxForwardsValue`
+  (a count, or `AboveU64` for digits beyond a `u64`, which is grammatical and no
+  error), and `MaxForwards::decide`, the
   rule for forwarding a TRACE or OPTIONS request, and §7.6.3's `via()`, whose
   members carry the received protocol, the `received-by` and the comment. This
   crate still writes neither field.

@@ -9,30 +9,34 @@ use crate::grammar::MAX_COMMENT_DEPTH;
 // holds.
 #[test]
 fn max_forwards_reads_its_decimal_count() {
-  assert_eq!(parse_max_forwards(b"0"), Ok(0));
-  assert_eq!(parse_max_forwards(b"10"), Ok(10));
-  assert_eq!(parse_max_forwards(b"007"), Ok(7));
-  assert_eq!(parse_max_forwards(b"18446744073709551615"), Ok(u64::MAX));
+  assert_eq!(parse_max_forwards(b"0"), Ok(MaxForwardsValue::Count(0)));
+  assert_eq!(parse_max_forwards(b"10"), Ok(MaxForwardsValue::Count(10)));
+  assert_eq!(parse_max_forwards(b"007"), Ok(MaxForwardsValue::Count(7)));
+  assert_eq!(
+    parse_max_forwards(b"18446744073709551615"),
+    Ok(MaxForwardsValue::Count(u64::MAX))
+  );
   assert_eq!(
     parse_max_forwards(b"0000000000000000000000000018446744073709551615"),
-    Ok(u64::MAX)
+    Ok(MaxForwardsValue::Count(u64::MAX))
   );
 }
 
-// One past the largest count, and far past it, is refused for its number and
-// never clamped to the largest: the count is what the next recipient
-// decrements, so a clamped one forwards the request a different number of times
-// than its sender asked.
+// One past the largest count, and far past it, is grammatical: `1*DIGIT` has no
+// bound, so it is a value of its own and no error, and never a clamp to the
+// largest count.
 #[test]
-fn an_overflowing_max_forwards_is_refused_not_clamped() {
+fn an_overflowing_max_forwards_is_above_u64_not_an_error() {
+  let long = "9".repeat(4096);
   for value in [
     b"18446744073709551616".as_slice(),
     b"99999999999999999999",
     b"340282366920938463463374607431768211456",
+    long.as_bytes(),
   ] {
     assert_eq!(
       parse_max_forwards(value),
-      Err(MaxForwardsError::Overflow),
+      Ok(MaxForwardsValue::AboveU64),
       "{value:?}"
     );
   }
@@ -70,16 +74,16 @@ fn a_max_forwards_that_is_not_digits_is_refused() {
 #[test]
 fn a_zero_max_forwards_stops_trace_and_options_alone() {
   assert_eq!(
-    MaxForwards::decide("TRACE", 0, 10),
+    MaxForwards::decide("TRACE", MaxForwardsValue::Count(0), 10),
     MaxForwards::RespondAsFinal
   );
   assert_eq!(
-    MaxForwards::decide("OPTIONS", 0, 10),
+    MaxForwards::decide("OPTIONS", MaxForwardsValue::Count(0), 10),
     MaxForwards::RespondAsFinal
   );
   for method in ["GET", "POST", "CONNECT", "HEAD", "PROPFIND"] {
     assert_eq!(
-      MaxForwards::decide(method, 0, 10),
+      MaxForwards::decide(method, MaxForwardsValue::Count(0), 10),
       MaxForwards::MayIgnore,
       "{method}"
     );
@@ -88,7 +92,7 @@ fn a_zero_max_forwards_stops_trace_and_options_alone() {
   // methods §7.6.2 names.
   for method in ["trace", "Trace", "options", "OPTION", ""] {
     assert_eq!(
-      MaxForwards::decide(method, 0, 10),
+      MaxForwards::decide(method, MaxForwardsValue::Count(0), 10),
       MaxForwards::MayIgnore,
       "{method}"
     );
@@ -114,14 +118,37 @@ fn a_counted_max_forwards_forwards_the_lesser_of_its_decrement_and_the_maximum()
       (5, 0, 0),
     ] {
       assert_eq!(
-        MaxForwards::decide(method, received, maximum),
+        MaxForwards::decide(method, MaxForwardsValue::Count(received), maximum),
         MaxForwards::Forward(forwarded),
         "{method} {received} {maximum}"
       );
     }
   }
   // Another method is still not governed, however large its count.
-  assert_eq!(MaxForwards::decide("GET", 12, 10), MaxForwards::MayIgnore);
+  assert_eq!(
+    MaxForwards::decide("GET", MaxForwardsValue::Count(12), 10),
+    MaxForwards::MayIgnore
+  );
+}
+
+// A value above `u64::MAX` forwards with the recipient's maximum, whatever it
+// is: the received value decremented by one is at least `u64::MAX`, which is at
+// least the maximum, so the lesser of the two is the maximum.
+#[test]
+fn an_above_u64_max_forwards_forwards_with_the_maximum() {
+  for method in ["TRACE", "OPTIONS"] {
+    for maximum in [0, 10, u64::MAX] {
+      assert_eq!(
+        MaxForwards::decide(method, MaxForwardsValue::AboveU64, maximum),
+        MaxForwards::Forward(maximum),
+        "{method} {maximum}"
+      );
+    }
+  }
+  assert_eq!(
+    MaxForwards::decide("GET", MaxForwardsValue::AboveU64, 10),
+    MaxForwards::MayIgnore
+  );
 }
 
 // ── RFC 9110 §7.6.3: Via ──────────────────────────────────────────────────────

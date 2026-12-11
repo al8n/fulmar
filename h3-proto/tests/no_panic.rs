@@ -481,14 +481,18 @@ fn connection_goaway_send_runs_clean() {
   // (RESET_STREAM then STOP_SENDING), and the repeated GOAWAY sends nothing new.
   assert!(goaway_send_step(black_box(&mut conn), black_box(0)));
   assert!(goaway_send_step(black_box(&mut conn), black_box(8)));
-  // A request id past the QUIC range leaves no ID to carry: no GOAWAY, no overflow.
+  // A request id past the QUIC range — the largest `u64` that is a client-initiated
+  // bidirectional ID — leaves no ID to carry: no GOAWAY, no overflow.
   let mut far = Connection::<h3_proto::Server>::new();
   assert!(black_box(far.start()).is_ok());
   far.provide_stream(
     black_box(StreamRole::ControlOut),
     black_box(StreamId::new(3)),
   );
-  assert!(goaway_send_step(black_box(&mut far), black_box(u64::MAX)));
+  assert!(goaway_send_step(
+    black_box(&mut far),
+    black_box(u64::MAX - 3)
+  ));
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

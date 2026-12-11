@@ -40,8 +40,9 @@ fuzz_target!(|data: &[u8]| {
   // ── 2) Client general request path: open_request + send_data_on. ─────────────
   let mut client = Connection::<Client, General>::new();
   let _ = client.start();
-  // Opt the peer in so open_request reaches the encode path (id 2 = peer control).
-  if let Ok(mut frames) = client.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch) {
+  // Opt the peer in so open_request reaches the encode path (id 3 = the server's
+  // control stream).
+  if let Ok(mut frames) = client.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
   }
   let req_headers: &[(&str, &str)] = &[
@@ -62,7 +63,7 @@ fuzz_target!(|data: &[u8]| {
   // ── 3) Server general response path: provide_stream + send_response. ─────────
   let mut server = Connection::<Server, General>::new();
   let _ = server.start();
-  if let Ok(mut frames) = server.handle_stream(StreamId::new(3), PEER_SETTINGS, &mut scratch) {
+  if let Ok(mut frames) = server.handle_stream(StreamId::new(2), PEER_SETTINGS, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
   }
   let sid = StreamId::new(0);

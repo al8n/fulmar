@@ -172,10 +172,23 @@ struct Captured {
 /// Pairs a client and server connection over a single shared stream-id space
 /// (the same [`StreamId`] identifies a stream on both ends), routing transmits
 /// between them and recording the observable outcomes.
+///
+/// Ids are QUIC stream IDs (RFC 9000 §2.1): a request stream is client-initiated
+/// bidirectional (`4k`), the client's unidirectional streams are `2 + 4k`, and the
+/// server's are `3 + 4k`.
 struct Harness<Mo: Mode = Tunnel> {
   client: StaticConnection<Client, Mo>,
   server: StaticConnection<Server, Mo>,
-  next_id: u64,
+  /// The next client-initiated unidirectional stream id (`2 + 4k`).
+  next_client_uni: u64,
+  /// The next server-initiated unidirectional stream id (`3 + 4k`).
+  next_server_uni: u64,
+  /// The next request stream id (client-initiated bidirectional, `4k`).
+  next_request: u64,
+  /// Request ids the client has registered, by opening them or by one provide.
+  client_requests: std::collections::BTreeSet<u64>,
+  /// Request ids the server has registered, each by one provide.
+  server_requests: std::collections::BTreeSet<u64>,
   client_established: bool,
   server_established: bool,
   server_saw_request: bool,
@@ -222,7 +235,11 @@ impl<Mo: Mode> Harness<Mo> {
     Self {
       client: Connection::new(),
       server: Connection::new(),
-      next_id: 0,
+      next_client_uni: 2,
+      next_server_uni: 3,
+      next_request: 0,
+      client_requests: std::collections::BTreeSet::new(),
+      server_requests: std::collections::BTreeSet::new(),
       client_established: false,
       server_established: false,
       server_saw_request: false,
@@ -242,10 +259,31 @@ impl<Mo: Mode> Harness<Mo> {
     }
   }
 
-  fn fresh_id(&mut self) -> StreamId {
-    let id = StreamId::new(self.next_id);
-    self.next_id = self.next_id.wrapping_add(1);
+  /// Mints the next unidirectional stream id that `side` initiates.
+  fn fresh_uni(&mut self, side: Side) -> StreamId {
+    let next = match side {
+      Side::Client => &mut self.next_client_uni,
+      Side::Server => &mut self.next_server_uni,
+    };
+    let id = StreamId::new(*next);
+    *next = next.wrapping_add(4);
     id
+  }
+
+  /// Mints the next request stream id.
+  fn fresh_request(&mut self) -> StreamId {
+    let id = StreamId::new(self.next_request);
+    self.next_request = self.next_request.wrapping_add(4);
+    id
+  }
+
+  /// Records that `side` has registered request stream `id`; returns whether this is
+  /// the first time.
+  fn note_request(&mut self, side: Side, id: StreamId) -> bool {
+    match side {
+      Side::Client => self.client_requests.insert(id.get()),
+      Side::Server => self.server_requests.insert(id.get()),
+    }
   }
 
   /// Drains every queued transmit from `from`, assigning ids to opened streams
@@ -294,38 +332,35 @@ impl<Mo: Mode> Harness<Mo> {
         // and is delivered as control bytes, registering nothing. The general
         // `open_request` enqueues its request HEADERS on a driver-minted id without an
         // `OpenRequest` round-trip, so the receiving peer learns of the new inbound
-        // bidi stream out of band — model that here by provisioning the stream on the
-        // `to` side (idempotent: a re-provide of an already-registered tunnel id is a
-        // no-op). This harness's ids are not QUIC ids and may collide, so a sender id
-        // that is both its control stream and a live request stream counts as the
-        // request; the GOAWAY tests keep their request ids clear of the control ids.
+        // bidi stream out of band. Model that as a driver does: the `to` side is
+        // provided the id once, on the first transmit that reaches it, and the side
+        // that sent on the id is never provided it.
         let on_control = match from {
-          Side::Client => {
-            self.client.role_of(id) == Some(StreamRole::ControlOut)
-              && self.client.stream_is_gone(id)
-          }
-          Side::Server => {
-            self.server.role_of(id) == Some(StreamRole::ControlOut)
-              && self.server.stream_is_gone(id)
-          }
+          Side::Client => self.client.role_of(id) == Some(StreamRole::ControlOut),
+          Side::Server => self.server.role_of(id) == Some(StreamRole::ControlOut),
         };
         if !on_control {
-          self.provide(to, StreamRole::Request, id);
+          self.note_request(from, id);
+          if self.note_request(to, id) {
+            self.provide(to, StreamRole::Request, id);
+          }
         }
         id
       }
       StreamKind::OpenUni(role) => {
-        let id = self.fresh_id();
+        let id = self.fresh_uni(from);
         // The opener records its own outbound uni stream's id↔role.
         self.provide(from, role, id);
         id
       }
       StreamKind::OpenRequest => {
-        let id = self.fresh_id();
+        let id = self.fresh_request();
         // Both ends register the bidi request stream (the driver registers the
         // inbound request when the peer opens it).
         self.provide(from, StreamRole::Request, id);
         self.provide(to, StreamRole::Request, id);
+        self.note_request(from, id);
+        self.note_request(to, id);
         self.request_id = Some(id);
         id
       }
@@ -3475,7 +3510,7 @@ fn close_before_request_stream_exists_still_emits_fin() {
   }
   assert!(!saw_early_fin, "no FIN before the request stream exists");
   // The driver opens the request stream and reports its id.
-  let req_id = StreamId::new(99);
+  let req_id = StreamId::new(100);
   c.provide_stream(StreamRole::Request, req_id);
   // Now the deferred FIN is retried on the next poll and emitted exactly once.
   let mut fin_count = 0usize;
@@ -3563,7 +3598,7 @@ fn filling_transmit_queue_returns_would_block() {
 #[test]
 fn grease_uni_stream_is_ignored() {
   let mut c: StaticConnection<Client> = Connection::new();
-  let id = StreamId::new(42);
+  let id = StreamId::new(43);
   let mut scratch = std::vec![0u8; 64];
   // 0x21 is a reserved/GREASE stream type (0x1f * N + 0x21); its bytes are
   // discarded with no frames and no error (RFC 9114 §6.2 / §9).
@@ -3590,7 +3625,7 @@ fn handle_stream_fin_before_headers_is_request_incomplete() {
   // connection terminal (so a peer cannot FIN the request stream before the CONNECT
   // exchange and leave the connection stuck handshaking).
   let mut c: StaticConnection<Client> = Connection::new();
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, id);
   c.handle_stream_fin(id);
   assert_eq!(
@@ -3607,7 +3642,7 @@ fn handle_stream_fin_before_headers_is_request_incomplete() {
 #[test]
 fn handle_stream_fin_mid_frame_enqueues_conn_error() {
   let mut c: StaticConnection<Client> = Connection::new();
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, id);
   // Feed one byte of a frame header (0x01 = HEADERS type, length varint missing),
   // leaving the FSM mid-frame; no items are produced yet. Scope the borrow so the
@@ -3637,7 +3672,7 @@ fn malformed_response_headers_does_not_establish_without_draining() {
   // connection becomes terminal and exactly one ConnError(QpackDecompressionFailed)
   // is enqueued (and NO Established).
   let mut c = Connection::<Client>::new();
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, id);
   // A HEADERS frame: prefix 0x00 0x00; 0xd9 = indexed static `:status 200` (a
   // valid first field line); 0x80 = indexed line with the static (T) bit clear,
@@ -3687,8 +3722,8 @@ fn malformed_response_headers_does_not_establish_without_draining() {
 fn duplicate_control_stream_is_stream_creation_error() {
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // First control stream (uni type byte 0x00) on id 10 — OK.
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc);
+  // First control stream (uni type byte 0x00) on id 7 — OK.
+  let _ = c.handle_stream(StreamId::new(7), &[0x00], &mut sc);
   // Second, different id 11, also control → H3_STREAM_CREATION_ERROR.
   assert!(matches!(
     c.handle_stream(StreamId::new(11), &[0x00], &mut sc).err(),
@@ -3701,18 +3736,18 @@ fn reregistering_same_critical_stream_id_is_ok() {
   // Re-seeing the same id for the same critical role is a no-op, not an error.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc);
+  let _ = c.handle_stream(StreamId::new(11), &[0x00], &mut sc);
   // Feeding the same id again (its type byte was already consumed; further bytes
   // route through the registered handler) must not be a stream-creation error.
-  assert!(c.handle_stream(StreamId::new(10), &[], &mut sc).is_ok());
+  assert!(c.handle_stream(StreamId::new(11), &[], &mut sc).is_ok());
 }
 
 #[test]
 fn control_stream_fin_is_closed_critical() {
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc); // register control stream
-  c.handle_stream_fin(StreamId::new(10));
+  let _ = c.handle_stream(StreamId::new(11), &[0x00], &mut sc); // register control stream
+  c.handle_stream_fin(StreamId::new(11));
   assert!(matches!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream))
@@ -3917,7 +3952,7 @@ fn accept_with_over_peer_max_field_section_size_is_field_section_too_large() {
   let bytes = peer_control_settings(&[0x06, 0x0a]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4098,7 +4133,7 @@ fn accept_with_after_peer_settings_succeeds() {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4131,7 +4166,7 @@ fn server_ready_to_accept() -> StaticConnection<Server> {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4289,7 +4324,7 @@ fn accept_with_second_call_is_noop_ok() {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4327,7 +4362,7 @@ fn accept_with_requires_request_headers_decoded_first() {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -4363,7 +4398,7 @@ fn accept_with_requires_request_headers_decoded_first() {
 fn feed_after_settings(frame_bytes: &[u8]) -> Result<(), H3Error> {
   let mut c = Connection::<Server>::new();
   let mut sc = [0u8; 128];
-  let id = StreamId::new(3);
+  let id = StreamId::new(2);
   // First, the control stream + a valid (empty) SETTINGS frame.
   let setup = peer_control_settings(&[]);
   c.handle_stream(id, &setup, &mut sc).map(|_| ())?;
@@ -4442,7 +4477,7 @@ fn non_settings_first_control_frame_is_missing_settings() {
   // frame — the first control frame must be SETTINGS (RFC 9114 §6.2.1).
   let bytes = [0x00u8, 0x00, 0x00]; // ctrl type, DATA frame type, length 0
   assert_eq!(
-    c.handle_stream(StreamId::new(3), &bytes, &mut sc).err(),
+    c.handle_stream(StreamId::new(2), &bytes, &mut sc).err(),
     Some(H3Error::MissingSettings)
   );
 }
@@ -4457,7 +4492,7 @@ fn oversized_control_settings_is_excessive_load_not_panic() {
   // (H3_EXCESSIVE_LOAD), NOT a malformed-frame error — and never a panic.
   let bytes = [0x00u8, 0x04, 0x44, 0x01];
   assert_eq!(
-    c.handle_stream(StreamId::new(3), &bytes, &mut sc).err(),
+    c.handle_stream(StreamId::new(2), &bytes, &mut sc).err(),
     Some(H3Error::ExcessiveLoad)
   );
 }
@@ -4550,7 +4585,7 @@ fn grease_uni_continuation_is_discarded_not_reclassified() {
   // are never reinterpreted as a fresh stream-type varint (RFC 9114 §6.2/§9).
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(1000);
+  let id = StreamId::new(1003);
   // First chunk classifies id as GREASE (type 0x21 → Ignored).
   {
     let mut frames = c.handle_stream(id, &[0x21], &mut sc).expect("grease ok");
@@ -4578,7 +4613,7 @@ fn flooding_inbound_uni_streams_past_cap_is_excessive_load() {
   let mut sc = [0u8; 64];
   // The first UNI_CAP distinct GREASE streams are tracked cleanly.
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(1000 + i);
+    let id = StreamId::new(1003 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x21, 0xaa, 0xbb], &mut sc)
       .expect("grease uni stream under cap must not error");
@@ -4603,7 +4638,7 @@ fn control_stream_after_grease_flood_is_still_classified() {
   let mut sc = [0u8; 128];
   // Several GREASE uni streams first (well under UNI_CAP).
   for i in 0..(super::UNI_CAP as u64 - 4) {
-    let id = StreamId::new(2000 + i);
+    let id = StreamId::new(2003 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x21, 0xaa, 0xbb], &mut sc)
       .expect("grease uni stream must not error");
@@ -4636,10 +4671,10 @@ fn duplicate_control_stream_survives_when_table_has_room() {
   // The duplicate-critical check fires by role, independent of GREASE entries.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // One real control stream (id 10), then some GREASE streams.
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc);
+  // One real control stream (id 7), then some GREASE streams.
+  let _ = c.handle_stream(StreamId::new(7), &[0x00], &mut sc);
   for i in 0..3u64 {
-    let _ = c.handle_stream(StreamId::new(20 + i), &[0x21], &mut sc);
+    let _ = c.handle_stream(StreamId::new(23 + 4 * i), &[0x21], &mut sc);
   }
   // A second control stream on a different id is still a creation error.
   assert_eq!(
@@ -4658,7 +4693,7 @@ fn push_uni_stream_is_id_error() {
   let mut sc = [0u8; 64];
   // 0x01 = push stream type, then some would-be push payload.
   assert_eq!(
-    c.handle_stream(StreamId::new(8), &[0x01, 0xaa, 0xbb], &mut sc)
+    c.handle_stream(StreamId::new(7), &[0x01, 0xaa, 0xbb], &mut sc)
       .err(),
     Some(H3Error::IdError),
     "a push unidirectional stream must fail the connection with H3_ID_ERROR"
@@ -4672,7 +4707,7 @@ fn push_uni_stream_with_split_type_varint_is_id_error() {
   // partial first byte stays Pending, then the second byte resolves to push.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(8);
+  let id = StreamId::new(7);
   {
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
@@ -4708,7 +4743,7 @@ fn fin_on_classified_ignored_uni_stream_frees_its_slot() {
   let mut sc = std::vec![0u8; 128];
   // Fill the whole table with classified-Ignored GREASE streams.
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(3000 + i);
+    let id = StreamId::new(3003 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x21, 0xaa, 0xbb], &mut sc)
       .expect("grease uni stream under cap must not error");
@@ -4717,7 +4752,7 @@ fn fin_on_classified_ignored_uni_stream_frees_its_slot() {
   // Cleanly FIN every GREASE stream: each closed extension stream must free its
   // slot, and FINing an Ignored stream is NOT a closed-critical-stream error.
   for i in 0..(super::UNI_CAP as u64) {
-    c.handle_stream_fin(StreamId::new(3000 + i));
+    c.handle_stream_fin(StreamId::new(3003 + 4 * i));
   }
   assert_eq!(
     c.poll_event(),
@@ -4767,7 +4802,7 @@ fn partial_type_varints_do_not_block_a_later_control_stream() {
   // is a truncated (incomplete) type varint, so each of these streams stays
   // Pending. Four such streams, all sharing the one bounded table.
   for i in 0..4u64 {
-    let id = StreamId::new(500 + i);
+    let id = StreamId::new(503 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
       .expect("partial type varint must not error");
@@ -4807,7 +4842,7 @@ fn fin_on_partial_type_varint_stream_frees_its_slot() {
   // fill to the last slot, FIN one, then a fresh stream is accepted — without
   // tripping the overflow on the live connection.)
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(700 + i);
+    let id = StreamId::new(703 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
       .expect("partial type varint under cap must not error");
@@ -4815,12 +4850,12 @@ fn fin_on_partial_type_varint_stream_frees_its_slot() {
   }
   // FIN the first partial stream: closing before declaring a type frees its slot
   // and must NOT be treated as a closed critical stream (no ConnError event).
-  c.handle_stream_fin(StreamId::new(700));
+  c.handle_stream_fin(StreamId::new(703));
   assert_eq!(c.poll_event(), None, "pending-stream FIN is not critical");
   assert!(!c.is_terminal(), "a pending-stream FIN keeps it healthy");
   // With a slot freed, a fresh inbound uni stream is accepted again.
   let mut frames = c
-    .handle_stream(StreamId::new(9001), &[0x21, 0xaa], &mut sc)
+    .handle_stream(StreamId::new(9003), &[0x21, 0xaa], &mut sc)
     .expect("a freed slot lets a new stream be tracked");
   assert!(frames.next().expect("no frames").is_none());
 }
@@ -4833,7 +4868,7 @@ fn flooding_partial_type_varint_streams_past_cap_is_excessive_load() {
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(800 + i);
+    let id = StreamId::new(803 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
       .expect("partial uni stream under cap must not error");
@@ -4841,7 +4876,7 @@ fn flooding_partial_type_varint_streams_past_cap_is_excessive_load() {
   }
   // One more distinct (still-partial) inbound uni stream overflows the table.
   assert_eq!(
-    c.handle_stream(StreamId::new(8888), &[0x40], &mut sc).err(),
+    c.handle_stream(StreamId::new(8891), &[0x40], &mut sc).err(),
     Some(H3Error::ExcessiveLoad)
   );
   // The overflow is connection-fatal — it routes through `fail`, making the
@@ -5716,7 +5751,7 @@ fn qpack_encoder_stream_instruction_is_encoder_stream_error() {
   // stream code 0x0201, NOT the generic QPACK_DECOMPRESSION_FAILED.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   // Type byte 0x02 classifies the encoder stream; the trailing 0x3f is an
   // instruction byte (Set Dynamic Table Capacity), forbidden here.
   assert_eq!(
@@ -5745,7 +5780,7 @@ fn qpack_encoder_stream_instruction_split_after_type_is_encoder_stream_error() {
   // instruction byte is the encoder-stream error.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   {
     let mut frames = c
       .handle_stream(id, &[0x02], &mut sc)
@@ -5767,7 +5802,7 @@ fn qpack_encoder_stream_set_capacity_zero_is_accepted() {
   // error, no frames), not rejected like a dynamic-table instruction.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   {
     let mut frames = c
       .handle_stream(id, &[0x02, 0x20], &mut sc)
@@ -5784,7 +5819,7 @@ fn qpack_encoder_stream_set_capacity_one_is_encoder_stream_error() {
   // error, NOT accepted like the value-0 special case.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   assert_eq!(
     c.handle_stream(id, &[0x02, 0x21], &mut sc).err(),
     Some(H3Error::QpackEncoderStreamError),
@@ -5798,7 +5833,7 @@ fn qpack_encoder_stream_insert_with_name_ref_is_encoder_stream_error() {
   // instruction, forbidden with QPACK_MAX_TABLE_CAPACITY=0: encoder-stream error.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   assert_eq!(
     c.handle_stream(id, &[0x02, 0x80], &mut sc).err(),
     Some(H3Error::QpackEncoderStreamError),
@@ -5813,7 +5848,7 @@ fn qpack_encoder_stream_set_capacity_zero_split_after_type_is_accepted() {
   // a complete single-byte instruction with no continuation) is accepted.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let id = StreamId::new(2);
+  let id = StreamId::new(7);
   {
     let mut frames = c
       .handle_stream(id, &[0x02], &mut sc)
@@ -5940,7 +5975,7 @@ fn open_with_after_reset_is_closed() {
   let mut c = Connection::<Client>::new();
   c.start().unwrap();
   drain_transmits(&mut c);
-  let req_id = StreamId::new(7);
+  let req_id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, req_id);
   c.handle_stream_reset(req_id, 0x010c);
   assert!(c.is_terminal());
@@ -6034,7 +6069,7 @@ fn out_of_order_calls_do_not_panic() {
   // the request/SETTINGS it would be the retriable WouldBlock; see
   // `server_accept_before_request_errors`.)
   assert_eq!(s.accept_with(&RESPONSE[..]), Err(Error::Closed));
-  s.handle_stream_fin(StreamId::new(1)); // FIN before any stream registered
+  s.handle_stream_fin(StreamId::new(0)); // FIN before any stream registered
 }
 
 // ── provide_stream must not silently rebind a role to a new id ────────
@@ -6087,9 +6122,9 @@ fn provide_stream_rebinding_a_critical_role_to_a_different_id_is_terminal() {
   // id provided for the already-bound ControlOut role is the same
   // duplicate-critical error.
   let mut c = Connection::<Client>::new();
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(0));
-  assert!(!c.is_terminal());
   c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  assert!(!c.is_terminal());
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
   assert!(
     c.is_terminal(),
     "a different-id critical rebind is terminal"
@@ -6193,13 +6228,13 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
   // not enqueue a duplicate event.
   //
   // Drive a server to Established (so send_data would otherwise succeed), then FIN
-  // the peer's inbound control stream (id 3, registered by the SETTINGS feed).
+  // the peer's inbound control stream (id 2, registered by the SETTINGS feed).
   let mut s = server_request_registered_no_peer_settings();
   let mut sc = [0u8; 128];
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -6212,7 +6247,7 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
   drain_transmits(&mut s);
   assert!(!s.is_terminal(), "healthy before the critical-stream FIN");
   // FIN the inbound control stream: a closed critical stream.
-  s.handle_stream_fin(StreamId::new(3));
+  s.handle_stream_fin(StreamId::new(2));
   assert_eq!(
     s.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream)),
@@ -6228,7 +6263,7 @@ fn critical_stream_fin_is_terminal_and_signals_once() {
     "send_data after a critical-stream FIN must be Closed"
   );
   // A second critical-stream FIN must NOT enqueue a duplicate event.
-  s.handle_stream_fin(StreamId::new(3));
+  s.handle_stream_fin(StreamId::new(2));
   assert_eq!(
     s.poll_event(),
     None,
@@ -6253,7 +6288,7 @@ fn clean_request_fin_after_headers_is_peer_closed_and_not_a_teardown() {
   // Tunnel frame boundary — the realistic shape this boundary case exercises.
   // (The pre-establishment FIN — FSM in Tunnel but tunnel NOT established — is the
   // DEFERRED-PeerClosed case covered by the deferred-emit tests below.)
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   let mut c = client_open_at_tunnel_boundary(id);
   // A clean FIN now lands at a frame boundary in Tunnel of an established tunnel: a
   // graceful half-close.
@@ -6818,7 +6853,7 @@ fn undrained_request_frames_drop_validates_trailing_forbidden_headers_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -6939,7 +6974,7 @@ fn fully_drained_request_frames_drop_is_not_a_spurious_failure() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -7522,7 +7557,7 @@ fn drop_request_frames_unobserved_does_not_grant_request_received_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -7621,7 +7656,7 @@ fn drop_malformed_first_headers_unobserved_is_still_fatal() {
   // the structural decode runs on the drop path and a malformed section is fatal —
   // while of course NOT establishing the tunnel.
   let mut c = Connection::<Client>::new();
-  let id = StreamId::new(7);
+  let id = StreamId::new(8);
   c.provide_stream(StreamRole::Request, id);
   // Same malformed section as `malformed_response_headers_does_not_establish_*`:
   // 0xd9 = valid `:status 200`, then 0x80 = a dynamic-table reference this
@@ -7677,7 +7712,7 @@ fn drop_request_frames_unobserved_then_later_data_is_message_error_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -7752,7 +7787,7 @@ fn general_server_handshaking_with_peer_settings() -> StaticConnection<Server, G
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -7770,7 +7805,7 @@ fn server_handshaking_with_peer_settings() -> StaticConnection<Server> {
   let bytes = peer_control_settings(&[0x08, 0x01]);
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -8036,7 +8071,7 @@ fn drop_request_frames_unobserved_then_clean_fin_no_peer_closed_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -8122,7 +8157,7 @@ fn observe_request_frame_then_drop_grants_request_received_server() {
   {
     let bytes = peer_control_settings(&[0x08, 0x01]);
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -8658,12 +8693,12 @@ fn terminal_conn_error_survives_saturated_queue_on_duplicate_provide_stream() {
   // id is no longer fatal in the multi-stream core, so a critical role is the
   // duplicate-stream trigger.)
   let mut c = Connection::<Client>::new();
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(0));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
   assert!(!c.is_terminal(), "healthy after the first binding");
   // Saturate the event queue so a queue-only push would be lost.
   saturate_event_queue(&mut c);
   // Trigger the no-return fatal path: a different id for the already-bound critical role.
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
   assert!(
     c.is_terminal(),
     "the duplicate critical stream makes the connection Failed even with a full queue"
@@ -8677,7 +8712,7 @@ fn terminal_conn_error_survives_saturated_queue_on_duplicate_provide_stream() {
   // After it is delivered, the connection is terminal with an empty queue.
   assert_eq!(c.poll_event(), None, "the terminal error is delivered once");
   // A second fatal condition does not re-deliver or overwrite the terminal error.
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(10));
   assert_eq!(
     c.poll_event(),
     None,
@@ -8692,10 +8727,10 @@ fn terminal_conn_error_survives_saturated_queue_on_critical_stream_fin() {
   // surface (via the dedicated slot), exactly once.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // Register the peer's inbound control stream (uni type 0x00) on id 10.
+  // Register the peer's inbound control stream (uni type 0x00) on id 11.
   {
     let _ = c
-      .handle_stream(StreamId::new(10), &[0x00], &mut sc)
+      .handle_stream(StreamId::new(11), &[0x00], &mut sc)
       .expect("control stream type byte ok");
   }
   assert!(
@@ -8705,7 +8740,7 @@ fn terminal_conn_error_survives_saturated_queue_on_critical_stream_fin() {
   // Saturate the event queue.
   saturate_event_queue(&mut c);
   // FIN the critical (control) stream: a no-return fatal path.
-  c.handle_stream_fin(StreamId::new(10));
+  c.handle_stream_fin(StreamId::new(11));
   assert!(
     c.is_terminal(),
     "closing a critical stream is terminal even with a full queue"
@@ -8717,7 +8752,7 @@ fn terminal_conn_error_survives_saturated_queue_on_critical_stream_fin() {
   );
   assert_eq!(c.poll_event(), None, "the terminal error is delivered once");
   // A second critical-stream FIN must not re-deliver the terminal error.
-  c.handle_stream_fin(StreamId::new(10));
+  c.handle_stream_fin(StreamId::new(11));
   assert_eq!(
     c.poll_event(),
     None,
@@ -8733,12 +8768,12 @@ fn terminal_conn_error_supersedes_queued_events() {
   // `poll_event` yields EXACTLY the terminal ConnError (from the dedicated slot),
   // then None — no stale queued PeerClosed ahead of it.
   let mut c = Connection::<Client>::new();
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(0));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
   // A couple of benign events (not a saturating flood) precede the failure.
   assert!(c.events.push(Event::PeerClosed).is_ok());
   assert!(c.events.push(Event::PeerClosed).is_ok());
   // No-return fatal path (a duplicate critical stream) with room still in the queue.
-  c.provide_stream(StreamRole::ControlOut, StreamId::new(2));
+  c.provide_stream(StreamRole::ControlOut, StreamId::new(6));
   assert!(c.is_terminal());
   // The terminal ConnError supersedes the stale queued events: it is delivered
   // first and alone, with the previously-queued PeerClosed events suppressed.
@@ -8869,20 +8904,20 @@ fn handle_stream_after_fail_ignores_control_stream_bytes() {
   // second error) — the connection is terminal.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // Register the peer's inbound control stream on id 10, then fail via its FIN.
+  // Register the peer's inbound control stream on id 11, then fail via its FIN.
   {
     let _ = c
-      .handle_stream(StreamId::new(10), &[0x00], &mut sc)
+      .handle_stream(StreamId::new(11), &[0x00], &mut sc)
       .expect("control type byte ok");
   }
-  c.handle_stream_fin(StreamId::new(10));
+  c.handle_stream_fin(StreamId::new(11));
   assert!(c.phase.is_failed(), "the critical-stream FIN failed it");
   // A forbidden control-stream frame (a DATA frame) would normally be
   // FrameUnexpected, but on a Failed connection `handle_stream` is a no-op: it must
   // return Ok(empty), not re-error.
   {
     let frames = c
-      .handle_stream(StreamId::new(10), &[0x00, 0x00], &mut sc)
+      .handle_stream(StreamId::new(11), &[0x00, 0x00], &mut sc)
       .expect("a Failed connection ignores further control bytes");
     drop(frames);
   }
@@ -8962,7 +8997,7 @@ fn server_request_observed_not_yet_accepted(req_id: StreamId) -> StaticConnectio
   let mut sc = [0u8; 128];
   {
     let mut frames = s
-      .handle_stream(StreamId::new(3), &bytes, &mut sc)
+      .handle_stream(StreamId::new(2), &bytes, &mut sc)
       .expect("control bytes ok");
     assert!(frames.next().expect("no frames").is_none());
   }
@@ -9066,14 +9101,14 @@ fn provide_stream_after_fail_is_a_noop() {
   // terminal core.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  // Register + FIN the inbound control stream (id 10): a no-return fatal path. No
+  // Register + FIN the inbound control stream (id 11): a no-return fatal path. No
   // request stream has been bound yet, so `request_id` is still None.
   {
     let _ = c
-      .handle_stream(StreamId::new(10), &[0x00], &mut sc)
+      .handle_stream(StreamId::new(11), &[0x00], &mut sc)
       .expect("control type byte ok");
   }
-  c.handle_stream_fin(StreamId::new(10));
+  c.handle_stream_fin(StreamId::new(11));
   assert!(c.phase.is_failed(), "the critical-stream FIN failed it");
   // Now the driver provides the request stream LATE. On a Failed connection this is
   // a no-op: no id bound, no FSM created.
@@ -9226,8 +9261,8 @@ fn reset_on_inbound_control_stream_is_closed_critical() {
   // peer's inbound control stream (type 0x00) is H3_CLOSED_CRITICAL_STREAM, terminal.
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let _ = c.handle_stream(StreamId::new(10), &[0x00], &mut sc); // register control stream
-  c.handle_stream_reset(StreamId::new(10), 0x010c);
+  let _ = c.handle_stream(StreamId::new(11), &[0x00], &mut sc); // register control stream
+  c.handle_stream_reset(StreamId::new(11), 0x010c);
   assert_eq!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream)),
@@ -9259,8 +9294,8 @@ fn reset_on_inbound_qpack_decoder_stream_is_closed_critical() {
   // The reset analog for the peer's QPACK DECODER stream (type 0x03).
   let mut c = Connection::<Client>::new();
   let mut sc = [0u8; 64];
-  let _ = c.handle_stream(StreamId::new(13), &[0x03], &mut sc); // classify QpackDecIn
-  c.handle_stream_reset(StreamId::new(13), 0x010c);
+  let _ = c.handle_stream(StreamId::new(15), &[0x03], &mut sc); // classify QpackDecIn
+  c.handle_stream_reset(StreamId::new(15), 0x010c);
   assert_eq!(
     c.poll_event(),
     Some(Event::ConnError(H3Error::ClosedCriticalStream)),
@@ -9304,7 +9339,7 @@ fn reset_on_classified_ignored_uni_stream_frees_its_slot() {
   let mut sc = std::vec![0u8; 128];
   // Fill the whole table with classified-Ignored GREASE streams (1-byte type 0x21).
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(3000 + i);
+    let id = StreamId::new(3003 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x21, 0xaa, 0xbb], &mut sc)
       .expect("grease uni stream under cap must not error");
@@ -9313,7 +9348,7 @@ fn reset_on_classified_ignored_uni_stream_frees_its_slot() {
   // Reset every GREASE stream: each closed extension stream must free its slot, and
   // resetting an Ignored stream is NOT a closed-critical-stream error.
   for i in 0..(super::UNI_CAP as u64) {
-    c.handle_stream_reset(StreamId::new(3000 + i), 0x010c);
+    c.handle_stream_reset(StreamId::new(3003 + 4 * i), 0x010c);
   }
   assert_eq!(
     c.poll_event(),
@@ -9354,7 +9389,7 @@ fn reset_on_partial_type_varint_stream_frees_its_slot() {
   let mut sc = [0u8; 64];
   // Reserve all UNI_CAP slots as Pending (each sends one byte of a 2-byte varint).
   for i in 0..(super::UNI_CAP as u64) {
-    let id = StreamId::new(700 + i);
+    let id = StreamId::new(703 + 4 * i);
     let mut frames = c
       .handle_stream(id, &[0x40], &mut sc)
       .expect("partial type varint under cap must not error");
@@ -9362,12 +9397,12 @@ fn reset_on_partial_type_varint_stream_frees_its_slot() {
   }
   // Reset the first partial stream: closing before declaring a type frees its slot and
   // must NOT be treated as a closed critical stream (no ConnError event).
-  c.handle_stream_reset(StreamId::new(700), 0x010c);
+  c.handle_stream_reset(StreamId::new(703), 0x010c);
   assert_eq!(c.poll_event(), None, "pending-stream reset is not critical");
   assert!(!c.is_terminal(), "a pending-stream reset keeps it healthy");
   // With a slot freed, a fresh inbound uni stream is accepted again.
   let mut frames = c
-    .handle_stream(StreamId::new(9001), &[0x21, 0xaa], &mut sc)
+    .handle_stream(StreamId::new(9003), &[0x21, 0xaa], &mut sc)
     .expect("a freed slot lets a new stream be tracked");
   assert!(frames.next().expect("no frames").is_none());
 }
@@ -9380,13 +9415,38 @@ fn reset_on_unknown_id_is_a_noop() {
   let mut c = Connection::<Client>::new();
   c.start().unwrap();
   drain_transmits(&mut c);
-  c.handle_stream_reset(StreamId::new(444), 0x010c);
+  // A server-initiated unidirectional id the peer never opened.
+  c.handle_stream_reset(StreamId::new(447), 0x010c);
   assert_eq!(
     c.poll_event(),
     None,
     "an unknown-id reset enqueues no event"
   );
   assert!(!c.is_terminal(), "an unknown-id reset is not terminal");
+}
+
+#[test]
+fn reset_on_unregistered_request_id_is_a_noop() {
+  // The bidirectional twin of `reset_on_unknown_id_is_a_noop`: a RESET_STREAM on a
+  // client-initiated bidirectional id that no request stream was registered on is
+  // ignored the same way (no panic, no event, no transmit, not terminal).
+  let mut c = Connection::<Client>::new();
+  c.start().unwrap();
+  drain_transmits(&mut c);
+  c.handle_stream_reset(StreamId::new(444), 0x010c);
+  assert_eq!(
+    c.poll_event(),
+    None,
+    "an unregistered request-id reset enqueues no event"
+  );
+  assert!(
+    c.poll_transmit().is_none(),
+    "an unregistered request-id reset enqueues no transmit"
+  );
+  assert!(
+    !c.is_terminal(),
+    "an unregistered request-id reset is not terminal"
+  );
 }
 
 #[test]
@@ -9462,14 +9522,16 @@ fn goaway_frame(id: u64) -> Vec<u8> {
   v
 }
 
-/// Feeds `bytes` on the peer control stream — id 3, where every helper here
-/// delivers the peer's SETTINGS — returning the `handle_stream` result.
+/// Feeds `bytes` on the peer control stream — the server's id 3 on a client, the
+/// client's id 2 on a server, where every helper here delivers the peer's SETTINGS —
+/// returning the `handle_stream` result.
 fn feed_control<Ro: Role, Mo: Mode>(
   c: &mut StaticConnection<Ro, Mo>,
   bytes: &[u8],
 ) -> Result<(), H3Error> {
+  let id = if Ro::IS_CLIENT { 3 } else { 2 };
   let mut sc = [0u8; 64];
-  c.handle_stream(StreamId::new(3), bytes, &mut sc)
+  c.handle_stream(StreamId::new(id), bytes, &mut sc)
     .map(|_| ())
 }
 
@@ -10221,7 +10283,7 @@ fn goaway_after_close_still_goes_out_and_the_close_is_unchanged() {
 fn server_goaway_reaches_the_client_end_to_end() {
   // Through the harness: the server's GOAWAY travels its control stream to the
   // client, which raises it and opens no new request, while the request accepted
-  // before it completes. (Request ids stay clear of this harness's uni ids, 0..=5.)
+  // before it completes.
   let mut h: Harness<General> = Harness::new();
   h.exchange_settings();
   let accepted = StreamId::new(8);
@@ -10276,10 +10338,11 @@ fn server_sends_no_goaway_once_request_stream_ids_are_spent() {
   assert_eq!(s.goaway(), Ok(None), "no ID above the last request stream");
   assert!(s.poll_transmit().is_none(), "and no GOAWAY frame");
   assert_eq!(s.goaway(), Ok(None), "the same on a repeat");
-  // An id past the QUIC range spends them too.
+  // An id past the QUIC range spends them too: the largest `u64` that is a
+  // client-initiated bidirectional ID.
   let mut s = Connection::<Server, General>::new();
   start_and_open_setup(&mut s, 7);
-  s.provide_stream(StreamRole::Request, StreamId::new(u64::MAX));
+  s.provide_stream(StreamRole::Request, StreamId::new(u64::MAX - 3));
   assert_eq!(s.goaway(), Ok(None));
   // One request stream before the last: the last is still free, so it is the bound.
   let mut s = Connection::<Server, General>::new();
@@ -13622,7 +13685,7 @@ fn handle_stream_stopped_clears_tombstones_across_all_local_cancel_paths() {
   let mut s2 = general_server_handshaking_with_peer_settings();
   s2.provide_stream(StreamRole::Request, live);
   s2.handle_stream_stopped(live);
-  s2.handle_stream_stopped(StreamId::new(3)); // peer control stream
+  s2.handle_stream_stopped(StreamId::new(2)); // peer control stream
   assert!(!s2.is_failed());
   assert!(!s2.stream_is_gone(live));
   assert_eq!(s2.poll_event(), None);

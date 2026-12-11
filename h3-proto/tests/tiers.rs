@@ -101,12 +101,12 @@ fn bare_tier_open_and_drain() {
   // Register a fake request stream id and feed the peer's control SETTINGS.
   conn.provide_stream(StreamRole::Request, StreamId::new(0));
   let mut scratch = [0u8; 512];
-  // The peer control stream (new unknown id = 1): type byte 0x00, then a SETTINGS
-  // frame (type=0x04, length=2) advertising ENABLE_CONNECT_PROTOCOL=1
-  // (id=0x08, value=0x01). The connection routes it to classify_uni then
-  // handle_control, which decodes and stores the peer's settings.
+  // The peer control stream (a new unknown id, 3: server-initiated unidirectional):
+  // type byte 0x00, then a SETTINGS frame (type=0x04, length=2) advertising
+  // ENABLE_CONNECT_PROTOCOL=1 (id=0x08, value=0x01). The connection routes it to
+  // classify_uni then handle_control, which decodes and stores the peer's settings.
   let ctrl_bytes: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
-  if let Ok(mut frames) = conn.handle_stream(StreamId::new(1), ctrl_bytes, &mut scratch) {
+  if let Ok(mut frames) = conn.handle_stream(StreamId::new(3), ctrl_bytes, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
   }
 
@@ -270,7 +270,7 @@ fn bare_tier_open_request_at_capacity_errs_without_headers() {
   // Feed the peer's control SETTINGS so `open_request` is past its readiness gate.
   let mut scratch = [0u8; 512];
   let ctrl_bytes: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
-  if let Ok(mut frames) = conn.handle_stream(StreamId::new(1), ctrl_bytes, &mut scratch) {
+  if let Ok(mut frames) = conn.handle_stream(StreamId::new(3), ctrl_bytes, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
   }
   // Drain the setup transmits so the only later transmit is the overflow reset.
@@ -387,7 +387,7 @@ fn bare_tier_malformed_open_request_preserves_seed_for_next_open() {
   // Feed the peer's control SETTINGS so `open_request` is past its readiness gate.
   let mut scratch = [0u8; 512];
   let ctrl_bytes: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
-  if let Ok(mut frames) = conn.handle_stream(StreamId::new(1), ctrl_bytes, &mut scratch) {
+  if let Ok(mut frames) = conn.handle_stream(StreamId::new(3), ctrl_bytes, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
   }
   while conn.poll_transmit().is_some() {}
@@ -571,7 +571,7 @@ fn bare_tier_reset_purges_queued_same_stream_data() {
   // Feed the peer's control SETTINGS so `open_request` is past its readiness gate.
   let mut scratch = [0u8; 512];
   let ctrl_bytes: &[u8] = &[0x00, 0x04, 0x02, 0x08, 0x01];
-  if let Ok(mut frames) = conn.handle_stream(StreamId::new(1), ctrl_bytes, &mut scratch) {
+  if let Ok(mut frames) = conn.handle_stream(StreamId::new(3), ctrl_bytes, &mut scratch) {
     while let Ok(Some(_)) = frames.next() {}
   }
   let id = StreamId::new(0);

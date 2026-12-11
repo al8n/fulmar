@@ -38,7 +38,7 @@ impl RpcMethod for Status {
   const METHOD: &'static str = "status";
   const IS_IDEMPOTENT: bool = true;
   type Params = ();
-  type Output = String;
+  type Output = u64;
 }
 
 assert_eq!(Status::METHOD, "status");

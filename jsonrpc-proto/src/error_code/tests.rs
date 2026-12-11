@@ -41,6 +41,13 @@ fn the_ends_of_each_range() {
 }
 
 #[test]
+fn the_reserved_gaps_around_the_predefined_codes() {
+  for code in [-32701, -32699, -32604, -32599, -32100] {
+    assert_eq!(kind(code), ErrorCodeKind::Reserved);
+  }
+}
+
+#[test]
 fn the_extremes_and_zero_are_application_codes() {
   assert_eq!(kind(i64::MIN), ErrorCodeKind::Application);
   assert_eq!(kind(i64::MAX), ErrorCodeKind::Application);

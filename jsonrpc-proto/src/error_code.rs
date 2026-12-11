@@ -38,14 +38,16 @@ impl ErrorCode {
   /// -32000). Every other value is an application code.
   #[inline]
   pub const fn kind(self) -> ErrorCodeKind {
+    // The arms are written disjoint on purpose, together covering
+    // -32768..=-32000.
     match self.0 {
       -32700 => ErrorCodeKind::ParseError,
-      -32600 => ErrorCodeKind::InvalidRequest,
-      -32601 => ErrorCodeKind::MethodNotFound,
-      -32602 => ErrorCodeKind::InvalidParams,
       -32603 => ErrorCodeKind::InternalError,
+      -32602 => ErrorCodeKind::InvalidParams,
+      -32601 => ErrorCodeKind::MethodNotFound,
+      -32600 => ErrorCodeKind::InvalidRequest,
       -32099..=-32000 => ErrorCodeKind::Server,
-      -32768..=-32000 => ErrorCodeKind::Reserved,
+      -32768..=-32701 | -32699..=-32604 | -32599..=-32100 => ErrorCodeKind::Reserved,
       _ => ErrorCodeKind::Application,
     }
   }

@@ -1530,6 +1530,27 @@ fn a_te_keeps_the_rules_a_sender_owes() {
   assert_eq!(out, [0xAAu8; 160], "a refused head wrote");
 }
 
+// RFC 9112 §7.4's two sender MUSTs bind a request, which is what a `TE` asks of
+// the next recipient, so a RESPONSE head states `TE: chunked` with no `TE`
+// connection option and is written: only the field's grammar holds there, and
+// `chunked` is a well-formed coding.
+#[test]
+fn a_response_head_may_state_te_chunked_without_the_te_option() {
+  let mut c = Connection::<Server, General>::new();
+  feed_request(&mut c, BODILESS);
+  let response: &[(&str, &[u8])] = &[("Content-Length", b"0"), ("TE", b"chunked")];
+  let mut out = [0u8; 96];
+  let n = c
+    .send_response(200, b"OK", response, BodyPlan::None, &mut out)
+    .expect("the two request MUSTs do not bind a response head");
+  let written = &out[..n];
+  assert!(
+    written.windows(12).any(|w| w == b"TE: chunked\r"),
+    "{}",
+    written.escape_ascii()
+  );
+}
+
 // RFC 9112 §9.6 on this crate's fourth corner: the General client ORIGINATING
 // an opportunistic offer. A request that offers an upgrade while stating `close`
 // asks a server to switch onto a connection this end has just said it is
